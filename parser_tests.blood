@@ -1,0 +1,520 @@
+/// Unit and parity tests covering Rust `logfmt 0.0.2`, `kr/logfmt`, `go-logfmt`,
+/// Grafana Loki, typed accessors, multi-line streams, and strict error diagnostics.
+namespace logfmt_kv
+
+test "upstream_logfmt_0_0_2_it_parses_full_suite" {
+    // 1. Main README / tests/lib.rs line with UTF-8 key, quoted literal tab, flag, unquoted values
+    let p1: Vec<LogPair> = parse("a=1 b=\"bar\" ƒ=2h3s r=\"esc\t\" d x=sf")
+    assert p1.len() == 6u64
+    assert p1[0u64] == LogPair.kv("a", "1")
+    assert p1[1u64] == LogPair.kv("b", "bar")
+    assert p1[2u64] == LogPair.kv("ƒ", "2h3s")
+    assert p1[3u64] == LogPair.kv("r", "esc\t")
+    assert p1[4u64] == LogPair.flag("d")
+    assert p1[5u64] == LogPair.kv("x", "sf")
+
+    // 2. Trailing empty value with space: "x= "
+    let p2: Vec<LogPair> = parse("x= ")
+    assert p2.len() == 1u64
+    assert p2[0u64] == LogPair.kv("x", "")
+
+    // 3. Empty value at EOF: "y="
+    let p3: Vec<LogPair> = parse("y=")
+    assert p3.len() == 1u64
+    assert p3[0u64] == LogPair.kv("y", "")
+
+    // 4. Bare flag: "y"
+    let p4: Vec<LogPair> = parse("y")
+    assert p4.len() == 1u64
+    assert p4[0u64] == LogPair.flag("y")
+
+    // 5. Simple unquoted: "y=f"
+    let p5: Vec<LogPair> = parse("y=f")
+    assert p5.len() == 1u64
+    assert p5[0u64] == LogPair.kv("y", "f")
+
+    // 6. Simple quoted: "y=\"f\""
+    let p6: Vec<LogPair> = parse("y=\"f\"")
+    assert p6.len() == 1u64
+    assert p6[0u64] == LogPair.kv("y", "f")
+
+    // 7. Unclosed quoted string with escaped inner quotes (exact upstream test case)
+    let p7: Vec<LogPair> = parse("y=\"f(\\\"x\\\")")
+    assert p7.len() == 1u64
+    assert p7[0u64] == LogPair.kv("y", "f(\"x\")")
+
+    // 8. Unquoted backslash preserved literally
+    let p8: Vec<LogPair> = parse("y=\\x")
+    assert p8.len() == 1u64
+    assert p8[0u64] == LogPair.kv("y", "\\x")
+
+    // 9. Leading `=y` garbage produces empty vector
+    let p9: Vec<LogPair> = parse("=y")
+    assert p9.is_empty()
+
+    // 10. Upstream benches/lib.rs line
+    let p10: Vec<LogPair> = parse("measure.test=1 measure.foo=bar measure.time=2h measure=\"foo\"")
+    assert p10.len() == 4u64
+    assert p10[0u64] == LogPair.kv("measure.test", "1")
+    assert p10[1u64] == LogPair.kv("measure.foo", "bar")
+    assert p10[2u64] == LogPair.kv("measure.time", "2h")
+    assert p10[3u64] == LogPair.kv("measure", "foo")
+}
+
+test "upstream_logfmt_0_0_2_compat_mode_exact_quirks" {
+    // Exact `logfmt 0.0.2` state machine parity on all upstream test cases.
+    let c1: Vec<LogPair> = parse_compat("a=1 b=\"bar\" ƒ=2h3s r=\"esc\t\" d x=sf")
+    assert c1.len() == 6u64
+    assert c1[2u64] == LogPair.kv("ƒ", "2h3s")
+    assert c1[4u64] == LogPair.flag("d")
+
+    assert parse_compat("x= ") == [LogPair.kv("x", "")]
+    assert parse_compat("y=") == [LogPair.kv("y", "")]
+    assert parse_compat("y") == [LogPair.flag("y")]
+    assert parse_compat("y=\"f(\\\"x\\\")") == [LogPair.kv("y", "f(\"x\")")]
+    assert parse_compat("y=\\x") == [LogPair.kv("y", "\\x")]
+    assert parse_compat("=y").is_empty()
+
+    // Upstream trailing space quirk: emits trailing empty flag `("", None)`.
+    let trailing: Vec<LogPair> = parse_compat("a=1 ")
+    assert trailing.len() == 2u64
+    assert trailing[0u64] == LogPair.kv("a", "1")
+    assert trailing[1u64] == LogPair.flag("")
+
+    // Upstream consecutive backslash behavior before non-quote: `\\ok\\ ` -> `\ok\ `
+    let esc: Vec<LogPair> = parse_compat("msg=\"with \\\\ok\\\\ status\"")
+    assert esc.len() == 1u64
+    assert esc[0u64] == LogPair.kv("msg", "with \\ok\\ status")
+}
+
+test "bare_flags_and_empty_values_anywhere_on_line" {
+    let rec: LogRecord = parse_line_strict_str("flag1 a= b=\"\" flag2 c=ok err=\"\" tail=")?
+    assert rec.len() == 7u64
+    assert rec.is_flag("flag1")
+    assert rec.contains("flag1")
+    assert rec.get("flag1") is .None
+    assert rec.get("a") == .Some("")
+    assert !rec.is_flag("a")
+    assert rec.get("b") == .Some("")
+    assert rec.is_flag("flag2")
+    assert rec.get("c") == .Some("ok")
+    assert rec.get("err") == .Some("")
+    assert rec.get("tail") == .Some("")
+}
+
+test "quoted_escapes_standard_and_unicode" {
+    let line: str = "msg=\"hello \\\"world\\\"\\nline 2\\r\\tindented\" path=\"C:\\\\logs\\\\app.log\" esc=\"end\\\\\" uni=\"\\u0041\\u00e9\\u2603\""
+    let rec: LogRecord = parse_line_strict_str(line)?
+    assert rec.len() == 4u64
+    assert rec.get("msg") == .Some("hello \"world\"\nline 2\r\tindented")
+    assert rec.get("path") == .Some("C:\\logs\\app.log")
+    assert rec.get("esc") == .Some("end\\")
+    assert rec.get("uni") == .Some("Aé☃")
+}
+
+test "quoted_unknown_escape_lenient_vs_strict" {
+    let line: str = "msg=\"keep \\q and \\u12 literal\""
+    let lenient: LogRecord = parse_line_str(line)
+    assert lenient.get("msg") == .Some("keep \\q and \\u12 literal")
+
+    let err_kind: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict_str(line)?
+        .None
+    } catch {
+        LogfmtError { kind, offset, line: ln, col } => {
+            assert offset == 10u64
+            assert ln == 1u64
+            assert col == 11u64
+            .Some(kind)
+        },
+    }
+    assert err_kind == .Some(.InvalidEscape)
+}
+
+test "utf8_keys_and_values_multilingual_and_emoji" {
+    let line: str = "ƒ=2h3s usuário=\"José Müller\" cidade=\"São Paulo\" status=ok emoji=\"🚀✅\" 日本語=テスト"
+    let rec: LogRecord = parse_line_strict_str(line)?
+    assert rec.len() == 6u64
+    assert rec.get("ƒ") == .Some("2h3s")
+    assert rec.get("usuário") == .Some("José Müller")
+    assert rec.get("cidade") == .Some("São Paulo")
+    assert rec.get("status") == .Some("ok")
+    assert rec.get("emoji") == .Some("🚀✅")
+    assert rec.get("日本語") == .Some("テスト")
+}
+
+test "repeated_keys_last_wins_first_and_all" {
+    let rec: LogRecord = parse_line_strict_str("tag=v1 level=info tag=v2 retry tag=v3")?
+    assert rec.get("tag") == .Some("v3")
+    assert rec.get_first("tag") == .Some("v1")
+    let all_tags: Vec<str> = rec.get_all("tag")
+    assert all_tags == ["v1", "v2", "v3"]
+    assert rec.contains("retry")
+    assert rec.is_flag("retry")
+    assert !rec.contains("missing")
+    assert rec.get_pair("missing") is .None
+}
+
+test "typed_accessors_i64_u64_f64_bool" {
+    let line: str = "neg=-42 zero=0 max_i64=9223372036854775807 min_i64=-9223372036854775808 max_u64=18446744073709551615 lat=14.25 sci=-1.5e-3 ok=true no=FALSE one=1 off=0 cached"
+    let rec: LogRecord = parse_line_strict_str(line)?
+
+    assert rec.get_i64("neg")? == .Some(-42i64)
+    assert rec.get_i64("zero")? == .Some(0i64)
+    assert rec.get_i64("max_i64")? == .Some(9223372036854775807i64)
+    assert rec.get_i64("min_i64")? == .Some(-9223372036854775808i64)
+    assert rec.get_i64("absent")? is .None
+
+    assert rec.get_u64("zero")? == .Some(0u64)
+    assert rec.get_u64("max_u64")? == .Some(18446744073709551615u64)
+    assert rec.get_u64("absent")? is .None
+
+    let .Some(lat) = rec.get_f64("lat")? else { assert false }
+    assert lat == 14.25
+    let .Some(sci) = rec.get_f64("sci")? else { assert false }
+    assert sci == -0.0015
+    assert rec.get_f64("absent")? is .None
+
+    assert rec.get_bool("ok")? == .Some(true)
+    assert rec.get_bool("no")? == .Some(false)
+    assert rec.get_bool("one")? == .Some(true)
+    assert rec.get_bool("off")? == .Some(false)
+    assert rec.get_bool("cached")? == .Some(true)
+    assert rec.get_bool("absent")? is .None
+}
+
+test "typed_accessors_error_cases" {
+    let rec: LogRecord = parse_line_strict_str("bad_num=abc neg=-5 flag_only bad_bool=maybe")?
+
+    let e1: Option<LogfmtErrorKind> = try { let _ = rec.get_i64("bad_num")?; .None } catch { LogfmtError { kind, .. } => .Some(kind) }
+    assert e1 == .Some(.InvalidNumber)
+
+    let e2: Option<LogfmtErrorKind> = try { let _ = rec.get_u64("neg")?; .None } catch { LogfmtError { kind, .. } => .Some(kind) }
+    assert e2 == .Some(.InvalidNumber)
+
+    let e3: Option<LogfmtErrorKind> = try { let _ = rec.get_i64("flag_only")?; .None } catch { LogfmtError { kind, .. } => .Some(kind) }
+    assert e3 == .Some(.InvalidNumber)
+
+    let e4: Option<LogfmtErrorKind> = try { let _ = rec.get_f64("bad_num")?; .None } catch { LogfmtError { kind, .. } => .Some(kind) }
+    assert e4 == .Some(.InvalidNumber)
+
+    let e5: Option<LogfmtErrorKind> = try { let _ = rec.get_bool("bad_bool")?; .None } catch { LogfmtError { kind, .. } => .Some(kind) }
+    assert e5 == .Some(.InvalidBool)
+}
+
+test "multiline_lf_crlf_empty_lines_and_tabs" {
+    let stream: str = "a=1\tb=2\r\n\r\n   c=3   d=\"x y\"\n\ne=4"
+    let recs: Vec<LogRecord> = parse_lines_strict(stream)?
+    assert recs.len() == 3u64
+    assert recs[0u64].get("a") == .Some("1")
+    assert recs[0u64].get("b") == .Some("2")
+    assert recs[1u64].get("c") == .Some("3")
+    assert recs[1u64].get("d") == .Some("x y")
+    assert recs[2u64].get("e") == .Some("4")
+
+    let sum: LogfmtSummary = scan_logfmt_summary_strict(stream)?
+    assert sum.lines == 3u64
+    assert sum.empty_lines == 2u64
+    assert sum.pairs == 5u64
+    assert sum.quoted_values == 1u64
+}
+
+test "strict_error_empty_key_with_line_and_col" {
+    let input: str = "ok=1\nfoo=bar =bad"
+    let got: Option<LogfmtError> = try {
+        let _ = parse_lines_strict(input)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let .Some(e) = got else { assert false }
+    assert e.kind == .EmptyKey
+    assert e.line == 2u64
+    assert e.col == 9u64
+    assert e.offset == 13u64
+}
+
+test "strict_error_unterminated_quote" {
+    let input: str = "level=error msg=\"never closed"
+    let got: Option<LogfmtError> = try {
+        let _ = parse_line_strict(input)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let .Some(e) = got else { assert false }
+    assert e.kind == .UnterminatedQuote
+    assert e.line == 1u64
+    assert e.col == 17u64
+    assert e.offset == 16u64
+}
+
+test "strict_error_unexpected_quote_and_equals_in_unquoted_value" {
+    let e1: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict("a=foo\"bar")?
+        .None
+    } catch {
+        LogfmtError { kind, offset, .. } => {
+            assert offset == 5u64
+            .Some(kind)
+        },
+    }
+    assert e1 == .Some(.UnexpectedQuote)
+
+    let e2: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict("a=\"ok\"extra")?
+        .None
+    } catch {
+        LogfmtError { kind, offset, .. } => {
+            assert offset == 6u64
+            .Some(kind)
+        },
+    }
+    assert e2 == .Some(.UnexpectedQuote)
+
+    let e3: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict("a=foo=bar")?
+        .None
+    } catch {
+        LogfmtError { kind, offset, .. } => {
+            assert offset == 5u64
+            .Some(kind)
+        },
+    }
+    assert e3 == .Some(.UnexpectedEquals)
+}
+
+test "strict_error_control_chars_in_key_and_value" {
+    let bad_key: [u8; 5] = [0x61u8, 0x01u8, 0x62u8, 0x3Du8, 0x31u8]
+    let e1: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict(bad_key)?
+        .None
+    } catch {
+        LogfmtError { kind, offset, col, .. } => {
+            assert offset == 1u64
+            assert col == 2u64
+            .Some(kind)
+        },
+    }
+    assert e1 == .Some(.InvalidKeyChar)
+
+    let bad_val: [u8; 5] = [0x61u8, 0x3Du8, 0x78u8, 0x7Fu8, 0x79u8]
+    let e2: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict(bad_val)?
+        .None
+    } catch {
+        LogfmtError { kind, offset, .. } => {
+            assert offset == 3u64
+            .Some(kind)
+        },
+    }
+    assert e2 == .Some(.InvalidValueChar)
+
+    let bad_quoted_nul: [u8; 6] = [0x61u8, 0x3Du8, 0x22u8, 0x00u8, 0x22u8, 0x0Au8]
+    let e3: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict(bad_quoted_nul)?
+        .None
+    } catch {
+        LogfmtError { kind, offset, .. } => {
+            assert offset == 3u64
+            .Some(kind)
+        },
+    }
+    assert e3 == .Some(.InvalidValueChar)
+}
+
+test "strict_error_invalid_utf8_and_trailing_backslash" {
+    let bad_utf8: [u8; 4] = [0x61u8, 0x3Du8, 0xFFu8, 0xFEu8]
+    let e1: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict(bad_utf8)?
+        .None
+    } catch {
+        LogfmtError { kind, .. } => .Some(kind),
+    }
+    assert e1 == .Some(.InvalidUtf8)
+
+    let trail_bs: str = "a=\"hello\\"
+    let e2: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict(trail_bs)?
+        .None
+    } catch {
+        LogfmtError { kind, .. } => .Some(kind),
+    }
+    assert e2 == .Some(.InvalidEscape)
+
+    let bad_surrogate: str = "a=\"\\uD800\""
+    let e3: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict(bad_surrogate)?
+        .None
+    } catch {
+        LogfmtError { kind, .. } => .Some(kind),
+    }
+    assert e3 == .Some(.InvalidEscape)
+}
+
+test "lenient_handles_garbage_and_unquoted_equals" {
+    let line: str = "=junk1 a=1 \"stray\" url=https://api.example/v1?x=1&y=2 =junk2 b=2"
+    let rec: LogRecord = parse_line_str(line)
+    assert rec.len() == 3u64
+    assert rec.get("a") == .Some("1")
+    assert rec.get("url") == .Some("https://api.example/v1?x=1&y=2")
+    assert rec.get("b") == .Some("2")
+}
+
+test "value_view_eq_bytes_and_unescape_into" {
+    let line: str = "plain=hello quoted=\"world\" esc=\"a \\\"b\\\" \\\\ c\\nd\\u0021\""
+    let it: LogfmtPairIter = LogfmtPairIter.new_strict(line)
+
+    let .Some(p0) = it.next_strict(line)? else { assert false }
+    let .Some(v0) = p0.value else { assert false }
+    assert !v0.quoted && !v0.has_escapes && !v0.needs_unescape()
+    assert v0.eq_bytes(line, "hello")
+    assert !v0.eq_bytes(line, "hell")
+
+    let .Some(p1) = it.next_strict(line)? else { assert false }
+    let .Some(v1) = p1.value else { assert false }
+    assert v1.quoted && !v1.has_escapes && !v1.needs_unescape()
+    assert v1.eq_bytes(line, "world")
+
+    let .Some(p2) = it.next_strict(line)? else { assert false }
+    let .Some(v2) = p2.value else { assert false }
+    assert v2.quoted && v2.has_escapes && v2.needs_unescape()
+    assert v2.eq_bytes(line, "a \"b\" \\ c\nd!")
+    assert !v2.eq_bytes(line, "a \"b\" \\ c\nd?")
+
+    let dst: [u8; 32] = [0u8; 32]
+    let n: u64 = unescape_value_into(v2, line, mut dst)?
+    assert std.bytes.eq(dst[0u64..n], "a \"b\" \\ c\nd!")
+
+    // Too small destination buffer fails with BufferTooSmall
+    let tiny: [u8; 4] = [0u8; 4]
+    let err: Option<LogfmtErrorKind> = try {
+        let _ = unescape_value_into(v2, line, mut tiny)?
+        .None
+    } catch {
+        LogfmtError { kind, .. } => .Some(kind),
+    }
+    assert err == .Some(.BufferTooSmall)
+}
+
+test "real_world_heroku_loki_slog_lines" {
+    let sample: str = "at=info method=GET path=\"/api/v2/items?limit=25\" host=api.example fwd=\"203.0.113.10\" dyno=web.1 connect=1ms service=14ms status=200 bytes=4096 protocol=https\nts=2026-12-31T12:00:00Z level=warn caller=ingester.go:412 msg=\"flush \\\"slow\\\" on \\\\tsdb\\\\ chunk\" org_id=tenant-7 samples=8192 latency_ms=42.75 retryable err=\"\"\ntime=2026-12-31T12:00:01Z level=ERROR msg=\"db connect failed\" attempt=3 backoff_ms=250.5 err=\"dial tcp: timeout\"\n"
+    let recs: Vec<LogRecord> = parse_lines_strict(sample)?
+    assert recs.len() == 3u64
+    assert recs[0u64].get("path") == .Some("/api/v2/items?limit=25")
+    assert recs[0u64].get_u64("status")? == .Some(200u64)
+    assert recs[1u64].get("msg") == .Some("flush \"slow\" on \\tsdb\\ chunk")
+    assert recs[1u64].get_bool("retryable")? == .Some(true)
+    assert recs[1u64].get("err") == .Some("")
+    assert recs[2u64].get("level") == .Some("ERROR")
+    assert recs[2u64].get_i64("attempt")? == .Some(3i64)
+}
+
+test "line_iter_edge_cases_empty_and_lone_cr" {
+    let empty: [u8; 0] = []
+    let it0: LogfmtLineIter = LogfmtLineIter.new(empty)
+    assert it0.next(empty) is .None
+
+    let lone_cr: str = "a=1\rb=2"
+    let it1: LogfmtLineIter = LogfmtLineIter.new(lone_cr)
+    let .Some(l1) = it1.next(lone_cr) else { assert false }
+    assert std.bytes.eq(l1.bytes(lone_cr), "a=1\rb=2")
+    assert it1.next(lone_cr) is .None
+
+    let blank_only: str = "\n\r\n\n"
+    let it2: LogfmtLineIter = LogfmtLineIter.new(blank_only)
+    assert it2.next_non_empty(blank_only) is .None
+}
+
+test "summary_counts_flags_empty_quoted_escaped_accurately" {
+    let doc: str = "a=1 b=\"two words\" c=\"e\\\"s\\\\c\" flag1 empty1= empty2=\"\"\n\nflag2 x=42\n"
+    let sum: LogfmtSummary = scan_logfmt_summary_strict(doc)?
+    assert sum.lines == 2u64
+    assert sum.empty_lines == 1u64
+    assert sum.pairs == 8u64
+    assert sum.flags == 2u64
+    assert sum.empty_values == 2u64
+    assert sum.quoted_values == 3u64
+    assert sum.escaped_values == 1u64
+    // Decoded values: "1"(1) + "two words"(9) + "e\"s\\c"(5) + ""(0) + ""(0) + "42"(2) = 17
+    assert sum.value_bytes == 17u64
+}
+
+test "quoted_empty_value_mid_line_and_multiple_quotes" {
+    let line: str = "a=\"\" b=\"\" c=\"x\" d= e=\"\""
+    let rec: LogRecord = parse_line_strict_str(line)?
+    assert rec.len() == 5u64
+    assert rec.get("a") == .Some("")
+    assert rec.get("b") == .Some("")
+    assert rec.get("c") == .Some("x")
+    assert rec.get("d") == .Some("")
+    assert rec.get("e") == .Some("")
+}
+
+test "strict_error_invalid_key_quote_and_del" {
+    let e1: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict("\"badkey\"=1")?
+        .None
+    } catch {
+        LogfmtError { kind, offset, col, .. } => {
+            assert offset == 0u64
+            assert col == 1u64
+            .Some(kind)
+        },
+    }
+    assert e1 == .Some(.InvalidKeyChar)
+
+    let e2: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict("foo\"bar=1")?
+        .None
+    } catch {
+        LogfmtError { kind, offset, col, .. } => {
+            assert offset == 3u64
+            assert col == 4u64
+            .Some(kind)
+        },
+    }
+    assert e2 == .Some(.InvalidKeyChar)
+
+    let del_key: [u8; 4] = [0x6Bu8, 0x7Fu8, 0x3Du8, 0x31u8]
+    let e3: Option<LogfmtErrorKind> = try {
+        let _ = parse_line_strict(del_key)?
+        .None
+    } catch {
+        LogfmtError { kind, offset, .. } => {
+            assert offset == 1u64
+            .Some(kind)
+        },
+    }
+    assert e3 == .Some(.InvalidKeyChar)
+}
+
+test "compat_iter_streaming_matches_parse_compat" {
+    let line: str = "a=1 b=\"bar\" ƒ=2h3s r=\"esc\t\" d x=\"f(\\\"x\\\")\" err=\"\""
+    let owned: Vec<LogPair> = parse_compat(line)
+    let pit: LogfmtPairIter = LogfmtPairIter.with_mode(line, .Compat)
+    let idx: u64 = 0u64
+    let scratch: [u8; 64] = [0u8; 64]
+    loop {
+        let .Some(pv) = pit.next(line) else { break }
+        assert std.bytes.eq(pv.key_bytes(line), owned[idx].key)
+        if pv.value is .Some(vv) {
+            let .Some(want) = owned[idx].val else { assert false }
+            let n: u64 = unescape_value_into_compat(vv, line, true, mut scratch)?
+            assert std.bytes.eq(scratch[0u64..n], want)
+        } else {
+            assert owned[idx].val is .None
+        }
+        idx += 1u64
+    }
+    assert idx == owned.len()
+}
+
+test "escaped_unicode_bmp_one_two_three_byte_utf8" {
+    let line: str = "u1=\"\\u007a\" u2=\"\\u00DF\" u3=\"\\u4e2d\" mix=\"a\\u00e9\\u20ACz\""
+    let rec: LogRecord = parse_line_strict_str(line)?
+    assert rec.get("u1") == .Some("z")
+    assert rec.get("u2") == .Some("ß")
+    assert rec.get("u3") == .Some("中")
+    assert rec.get("mix") == .Some("aé€z")
+}

@@ -1,0 +1,108 @@
+/// Byte spans, parsing modes, and structured error taxonomy for `logfmt_kv`.
+namespace logfmt_kv
+
+/// Half-open byte span `[start, end)` referencing an input `[u8]` slice.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Construct a [[Span]] covering `[start, end)`.
+@inline(always)
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start: start, end: end }
+}
+
+/// Construct an empty [[Span]] at `at`.
+@inline(always)
+pub fn Span.empty(at: u64) -> Span {
+    Span { start: at, end: at }
+}
+
+/// Byte length of `s`.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Return `true` when `s` has zero length.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrow the byte slice `data[s.start..s.end]`.
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] {
+    data[s.start..s.end]
+}
+
+/// Parsing mode controlling strictness and compatibility semantics.
+@derive(Copy, Eq, Show)
+pub enum ParseMode {
+    /// Lenient standard `kr/logfmt` / `go-logfmt` / Grafana Loki parsing:
+    /// skips malformed leading `=garbage` tokens, treats unclosed quotes at
+    /// EOL as extending to EOL, preserves unknown `\x` escapes literally, and
+    /// accepts `k=` and `k=""` anywhere on the line.
+    Lenient
+    /// Strict `logfmt` validation: fails with [[LogfmtError]] (exact byte
+    /// offset, 1-based line, 1-based column) on empty keys, invalid key/value
+    /// characters, unterminated quotes, unknown escapes, unexpected quotes or
+    /// `=` inside unquoted values, and invalid UTF-8.
+    Strict
+    /// Exact Rust `logfmt 0.0.2` compatibility mode reproducing the upstream
+    /// single-pass character state machine (only ASCII space `' '` splits
+    /// pairs, only `\"` and consecutive `\\` unescape, trailing spaces and
+    /// mid-line empty values follow `logfmt 0.0.2`).
+    Compat
+}
+
+/// Category of syntax, encoding, conversion, or output-buffer error.
+@derive(Copy, Eq, Show)
+pub enum LogfmtErrorKind {
+    /// Encountered `=` without a preceding key (e.g., `=value`).
+    EmptyKey
+    /// Encountered a control character (`< 0x20` or `0x7F`) or `"` inside a key.
+    InvalidKeyChar
+    /// Encountered an unexpected `"` inside an unquoted value or immediately
+    /// after a closing quote without separating whitespace.
+    UnexpectedQuote
+    /// Encountered an unquoted `=` inside an unquoted value in strict mode.
+    UnexpectedEquals
+    /// Encountered a disallowed control character inside a value.
+    InvalidValueChar
+    /// Reached end of line / input before finding the closing `"` of a quoted value.
+    UnterminatedQuote
+    /// Encountered an unrecognized or truncated escape sequence in strict mode.
+    InvalidEscape
+    /// Input bytes are not valid UTF-8.
+    InvalidUtf8
+    /// Value could not be parsed as the requested integer or floating-point type.
+    InvalidNumber
+    /// Value could not be parsed as a boolean (`true`/`false`/`1`/`0`).
+    InvalidBool
+    /// Caller-provided destination `[u8]` buffer is too small for the encoded output.
+    BufferTooSmall
+}
+
+/// Structured error with exact 0-based byte offset and 1-based line/column.
+@derive(Copy, Eq, Show)
+pub struct LogfmtError {
+    pub kind: LogfmtErrorKind
+    pub offset: u64
+    pub line: u64
+    pub col: u64
+}
+
+/// Construct a [[LogfmtError]] at `(offset, line, col)`.
+@inline(always)
+pub fn LogfmtError.new(kind: LogfmtErrorKind, offset: u64, line: u64, col: u64) -> LogfmtError {
+    LogfmtError { kind: kind, offset: offset, line: line, col: col }
+}
+
+/// Construct a [[LogfmtError]] for a buffer-size failure at `offset`.
+@inline(always)
+pub fn LogfmtError.buffer_too_small(offset: u64) -> LogfmtError {
+    LogfmtError { kind: .BufferTooSmall, offset: offset, line: 0u64, col: 0u64 }
+}

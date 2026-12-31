@@ -1,0 +1,26 @@
+/// Pure Blood zero-allocation parser, streaming scanner, DOM record model, and
+/// canonical encoder for Heroku / Go (`kr/logfmt`, `go-logfmt`) / Grafana Loki
+/// `logfmt` structured logs, with full parity against Rust `logfmt 0.0.2`.
+///
+/// Features:
+/// - Zero-allocation SIMD streaming (`LogfmtLineIter`, `LogfmtPairIter`,
+///   `UnescapeIter` / `next_unescaped_segment`, `unescape_value_into`,
+///   `scan_logfmt_summary`, `fold_logfmt_stream`) proven under
+///   `@budget(max_heap_allocs: 0)`.
+/// - Three parsing modes: `Lenient` (standard `kr/logfmt` + `logfmt 0.0.2`
+///   compatibility), `Strict` (full `LogfmtError` with offset/line/col), and
+///   `Compat` (literal `logfmt 0.0.2` state-machine parity).
+/// - Owned DOM (`LogRecord`, `LogPair`, `parse`, `parse_line`, `parse_lines`,
+///   `parse_line_strict`, `parse_lines_strict`) with typed accessors
+///   (`get`, `get_i64`, `get_u64`, `get_f64`, `get_bool`, `contains`).
+/// - Smart auto-quoting writers: `LogfmtWriter` (`std.bytes.Bytes`) and
+///   zero-alloc `SliceLogfmtWriter` (`mut [u8]`, `@budget(max_heap_allocs: 0)`).
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "logfmt_kv"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

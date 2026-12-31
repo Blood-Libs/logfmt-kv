@@ -1,0 +1,566 @@
+/// Smart auto-quoting `logfmt` serializers:
+/// - [[LogfmtWriter]]: grows a `std.bytes.Bytes` buffer.
+/// - [[SliceLogfmtWriter]]: `@derive(Copy)` cursor writing directly into a caller
+///   `mut [u8]` slice with **0 heap allocations** (`@budget(max_heap_allocs: 0)`),
+///   including exact shortest IEEE-754 `f64` formatting.
+namespace logfmt_kv
+
+// SIMD nibble table for bytes requiring quoting in `logfmt` values:
+//   - 0x00..0x1F (control chars incl. \t, \n, \r) : hi in {0, 1} -> bit 0x01
+//   - 0x20 (' ') and 0x22 ('"')                   : hi = 2, lo in {0, 2} -> bit 0x02
+//   - 0x3D ('=')                                  : hi = 3, lo = 13 -> bit 0x04
+//   - 0x5C ('\')                                  : hi = 5, lo = 12 -> bit 0x08
+//   - 0x7F (DEL)                                  : hi = 7, lo = 15 -> bit 0x10
+const QUOTE_NEED_LO: [u8; 16] = [
+    0x03u8, 0x01u8, 0x03u8, 0x01u8,
+    0x01u8, 0x01u8, 0x01u8, 0x01u8,
+    0x01u8, 0x01u8, 0x01u8, 0x01u8,
+    0x09u8, 0x05u8, 0x01u8, 0x11u8,
+]
+
+const QUOTE_NEED_HI: [u8; 16] = [
+    0x01u8, 0x01u8, 0x02u8, 0x04u8,
+    0x00u8, 0x08u8, 0x00u8, 0x10u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+const HEX_LOWER: [u8; 16] = [
+    0x30u8, 0x31u8, 0x32u8, 0x33u8,
+    0x34u8, 0x35u8, 0x36u8, 0x37u8,
+    0x38u8, 0x39u8, 0x61u8, 0x62u8,
+    0x63u8, 0x64u8, 0x65u8, 0x66u8,
+]
+
+/// Return `true` when `key` is a valid `logfmt` key (non-empty and containing no
+/// spaces, tabs, control bytes, `"`, `=`, or DEL).
+@inline
+pub fn is_valid_key(key: [u8]) -> bool {
+    let n: u64 = key.len()
+    if n == 0u64 {
+        return false
+    }
+    std.bytes.find_stop_nibble(key, 0u64, n, KEY_STOP_LO, KEY_STOP_HI) == n
+}
+
+/// Return `true` when `val` must be double-quoted to round-trip unambiguously
+/// (empty, or contains whitespace, `=`, `"`, `\`, or ASCII control characters).
+@inline
+pub fn needs_quoting(val: [u8]) -> bool {
+    let n: u64 = val.len()
+    if n == 0u64 {
+        return true
+    }
+    std.bytes.find_stop_nibble(val, 0u64, n, QUOTE_NEED_LO, QUOTE_NEED_HI) < n
+}
+
+// ---------------------------------------------------------------------------
+// Owned Writer (`LogfmtWriter`, backed by `std.bytes.Bytes`)
+// ---------------------------------------------------------------------------
+
+/// Growing `std.bytes.Bytes` `logfmt` encoder with automatic smart quoting.
+pub struct LogfmtWriter {
+    pub buf: std.bytes.Bytes
+    priv has_fields: bool
+}
+
+/// Construct an empty [[LogfmtWriter]].
+pub fn LogfmtWriter.new() -> LogfmtWriter {
+    LogfmtWriter { buf: std.bytes.Bytes.new(), has_fields: false }
+}
+
+/// Construct a [[LogfmtWriter]] pre-sized with `cap` bytes.
+pub fn LogfmtWriter.with_capacity(cap: u64) -> LogfmtWriter {
+    LogfmtWriter { buf: std.bytes.Bytes.with_capacity(cap), has_fields: false }
+}
+
+/// Number of encoded bytes currently buffered.
+@inline(always)
+pub fn LogfmtWriter.len(w: LogfmtWriter) -> u64 {
+    w.buf.len()
+}
+
+/// Return `true` when no bytes have been written.
+@inline(always)
+pub fn LogfmtWriter.is_empty(w: LogfmtWriter) -> bool {
+    w.buf.is_empty()
+}
+
+/// Reset buffer length to zero while keeping allocated capacity.
+pub fn LogfmtWriter.clear(mut w: LogfmtWriter) {
+    w.buf.clear()
+    w.has_fields = false
+}
+
+/// Borrow the encoded bytes written so far.
+@inline(always)
+pub fn LogfmtWriter.view_of(w: LogfmtWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Consume `w` and return its underlying `std.bytes.Bytes`.
+pub fn LogfmtWriter.into_bytes(move w: LogfmtWriter) -> std.bytes.Bytes {
+    w.buf
+}
+
+/// Consume `w` and return the encoded `logfmt` text as a `str`.
+pub fn LogfmtWriter.into_str(move w: LogfmtWriter) -> str {
+    w.buf.into_str_lossy()
+}
+
+priv fn push_quoted_bytes(mut buf: std.bytes.Bytes, val: [u8]) {
+    buf.push_byte(0x22u8)
+    let n: u64 = val.len()
+    let p: u64 = 0u64
+    while p < n {
+        let hit: u64 = std.bytes.find_stop_nibble(val, p, n, QUOTE_NEED_LO, QUOTE_NEED_HI)
+        if hit > p {
+            buf.push_bytes(val[p..hit])
+        }
+        if hit >= n {
+            break
+        }
+        let b: u8 = val[hit]
+        if b == 0x22u8 {
+            buf.push_str("\\\"")
+        } else if b == 0x5Cu8 {
+            buf.push_str("\\\\")
+        } else if b == 0x0Au8 {
+            buf.push_str("\\n")
+        } else if b == 0x0Du8 {
+            buf.push_str("\\r")
+        } else if b == 0x09u8 {
+            buf.push_str("\\t")
+        } else if b == 0x20u8 || b == 0x3Du8 {
+            buf.push_byte(b)
+        } else {
+            // Remaining ASCII control bytes (< 0x20 or 0x7F) encoded as \u00XX.
+            buf.push_str("\\u00")
+            buf.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+            buf.push_byte(HEX_LOWER[(b & 0x0Fu8).to_u64()])
+        }
+        p = hit + 1u64
+    }
+    buf.push_byte(0x22u8)
+}
+
+@inline
+priv fn writer_begin_field(mut w: LogfmtWriter, key: [u8]) {
+    if w.has_fields {
+        w.buf.push_byte(0x20u8)
+    }
+    w.buf.push_bytes(key)
+    w.has_fields = true
+}
+
+/// Write a `key=val` field, automatically quoting and escaping `val` only when needed.
+pub fn LogfmtWriter.write_bytes(mut w: LogfmtWriter, key: [u8], val: [u8]) {
+    writer_begin_field(mut w, key)
+    w.buf.push_byte(0x3Du8)
+    if needs_quoting(val) {
+        push_quoted_bytes(mut w.buf, val)
+    } else {
+        w.buf.push_bytes(val)
+    }
+}
+
+/// Write a string `key=val` field with smart auto-quoting.
+pub fn LogfmtWriter.write_str(mut w: LogfmtWriter, key: str, val: str) {
+    w.write_bytes(key, val)
+}
+
+/// Write a signed 64-bit integer `key=val` field (never quoted).
+pub fn LogfmtWriter.write_i64(mut w: LogfmtWriter, key: str, val: i64) {
+    writer_begin_field(mut w, key)
+    w.buf.push_byte(0x3Du8)
+    w.buf.push_i64(val)
+}
+
+/// Write an unsigned 64-bit integer `key=val` field (never quoted).
+pub fn LogfmtWriter.write_u64(mut w: LogfmtWriter, key: str, val: u64) {
+    writer_begin_field(mut w, key)
+    w.buf.push_byte(0x3Du8)
+    w.buf.push_u64(val)
+}
+
+/// Write an IEEE-754 `f64` `key=val` field using shortest round-trip decimal spelling.
+pub fn LogfmtWriter.write_f64(mut w: LogfmtWriter, key: str, val: f64) {
+    writer_begin_field(mut w, key)
+    w.buf.push_byte(0x3Du8)
+    let bits: u64 = val.to_bits()
+    let neg: bool = (bits >> 63u64) != 0u64
+    let exp: u64 = (bits >> 52u64) & 0x7FFu64
+    let mant: u64 = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if exp == 0x7FFu64 {
+        if mant != 0u64 {
+            w.buf.push_str("NaN")
+        } else if neg {
+            w.buf.push_str("-inf")
+        } else {
+            w.buf.push_str("inf")
+        }
+        return
+    }
+    if neg {
+        w.buf.push_byte(0x2Du8)
+    }
+    let abs_v: f64 = std.f64.from_bits(bits & 0x7FFF_FFFF_FFFF_FFFFu64)
+    let tmp: str = ""
+    std.text.push_f64_shortest_compact(mut tmp, abs_v)
+    w.buf.push_str(tmp)
+}
+
+/// Write a boolean `key=true` / `key=false` field.
+pub fn LogfmtWriter.write_bool(mut w: LogfmtWriter, key: str, val: bool) {
+    writer_begin_field(mut w, key)
+    if val {
+        w.buf.push_str("=true")
+    } else {
+        w.buf.push_str("=false")
+    }
+}
+
+/// Write a bare boolean flag (`key` with no `=`).
+pub fn LogfmtWriter.write_flag(mut w: LogfmtWriter, key: str) {
+    writer_begin_field(mut w, key)
+}
+
+/// Write an explicit empty value (`key=""`).
+pub fn LogfmtWriter.write_empty(mut w: LogfmtWriter, key: str) {
+    writer_begin_field(mut w, key)
+    w.buf.push_str("=\"\"")
+}
+
+/// Write every pair in `rec` onto the current line.
+pub fn LogfmtWriter.write_record(mut w: LogfmtWriter, rec: LogRecord) {
+    let i: u64 = 0u64
+    let n: u64 = rec.pairs.len()
+    while i < n {
+        if rec.pairs[i].val is .Some(v) {
+            w.write_str(rec.pairs[i].key, v)
+        } else {
+            w.write_flag(rec.pairs[i].key)
+        }
+        i += 1u64
+    }
+}
+
+/// Terminate the current log line with `\n` and reset field separation state.
+pub fn LogfmtWriter.finish_line(mut w: LogfmtWriter) {
+    w.buf.push_byte(0x0Au8)
+    w.has_fields = false
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Slice Writer (`SliceLogfmtWriter`, `@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// `@derive(Copy)` zero-allocation cursor that encodes `logfmt` lines directly
+/// into a caller-owned `mut [u8]` buffer.
+///
+/// Every method fails with `LogfmtError { kind: .BufferTooSmall, .. }` without
+/// leaving partial fields behind when `dst` lacks capacity.
+@derive(Copy, Eq, Show)
+pub struct SliceLogfmtWriter {
+    pub pos: u64
+    priv has_fields: bool
+}
+
+/// Construct a fresh [[SliceLogfmtWriter]] positioned at byte `0`.
+@inline(always)
+pub fn SliceLogfmtWriter.new() -> SliceLogfmtWriter {
+    SliceLogfmtWriter { pos: 0u64, has_fields: false }
+}
+
+/// Total number of bytes written into the destination slice so far.
+@inline(always)
+pub fn SliceLogfmtWriter.written(w: SliceLogfmtWriter) -> u64 {
+    w.pos
+}
+
+/// Reset cursor to byte `0` for buffer reuse.
+@inline(always)
+pub fn SliceLogfmtWriter.reset(mut w: SliceLogfmtWriter) {
+    w.pos = 0u64
+    w.has_fields = false
+}
+
+@inline
+priv fn slice_put_byte(mut dst: [u8], pos: u64, b: u8) -> u64 fails { LogfmtError } {
+    if pos >= dst.len() {
+        fail LogfmtError.buffer_too_small(pos + 1u64)
+    }
+    dst[pos] = b
+    pos + 1u64
+}
+
+@inline
+priv fn slice_put_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 fails { LogfmtError } {
+    let n: u64 = src.len()
+    if pos + n > dst.len() {
+        fail LogfmtError.buffer_too_small(pos + n)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        dst[pos + i] = src[i]
+        i += 1u64
+    }
+    pos + n
+}
+
+@inline
+priv fn slice_put_u64_dec(mut dst: [u8], pos: u64, val: u64) -> u64 fails { LogfmtError } {
+    let tmp: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let cur: u64 = val
+    if cur == 0u64 {
+        tmp[0u64] = 0x30u8
+        len = 1u64
+    } else {
+        while cur > 0u64 {
+            tmp[len] = 0x30u8 + (cur % 10u64).to_u8()
+            cur = cur / 10u64
+            len += 1u64
+        }
+    }
+    if pos + len > dst.len() {
+        fail LogfmtError.buffer_too_small(pos + len)
+    }
+    let i: u64 = 0u64
+    while i < len {
+        dst[pos + i] = tmp[len - 1u64 - i]
+        i += 1u64
+    }
+    pos + len
+}
+
+priv fn slice_put_quoted(mut dst: [u8], start_pos: u64, val: [u8]) -> u64 fails { LogfmtError } {
+    let pos: u64 = slice_put_byte(mut dst, start_pos, 0x22u8)?
+    let n: u64 = val.len()
+    let p: u64 = 0u64
+    while p < n {
+        let hit: u64 = std.bytes.find_stop_nibble(val, p, n, QUOTE_NEED_LO, QUOTE_NEED_HI)
+        if hit > p {
+            pos = slice_put_bytes(mut dst, pos, val[p..hit])?
+        }
+        if hit >= n {
+            break
+        }
+        let b: u8 = val[hit]
+        if b == 0x22u8 {
+            pos = slice_put_bytes(mut dst, pos, "\\\"")?
+        } else if b == 0x5Cu8 {
+            pos = slice_put_bytes(mut dst, pos, "\\\\")?
+        } else if b == 0x0Au8 {
+            pos = slice_put_bytes(mut dst, pos, "\\n")?
+        } else if b == 0x0Du8 {
+            pos = slice_put_bytes(mut dst, pos, "\\r")?
+        } else if b == 0x09u8 {
+            pos = slice_put_bytes(mut dst, pos, "\\t")?
+        } else if b == 0x20u8 || b == 0x3Du8 {
+            pos = slice_put_byte(mut dst, pos, b)?
+        } else {
+            pos = slice_put_bytes(mut dst, pos, "\\u00")?
+            pos = slice_put_byte(mut dst, pos, HEX_LOWER[(b >> 4u8).to_u64()])?
+            pos = slice_put_byte(mut dst, pos, HEX_LOWER[(b & 0x0Fu8).to_u64()])?
+        }
+        p = hit + 1u64
+    }
+    slice_put_byte(mut dst, pos, 0x22u8)?
+}
+
+@inline
+priv fn slice_begin_field(
+    w: SliceLogfmtWriter,
+    mut dst: [u8],
+    key: [u8],
+) -> u64 fails { LogfmtError } {
+    let pos: u64 = w.pos
+    if w.has_fields {
+        pos = slice_put_byte(mut dst, pos, 0x20u8)?
+    }
+    slice_put_bytes(mut dst, pos, key)?
+}
+
+/// Write a byte-slice `key=val` field into `dst` with auto-quoting and **0 heap allocations**.
+pub fn SliceLogfmtWriter.write_bytes(
+    mut w: SliceLogfmtWriter,
+    mut dst: [u8],
+    key: [u8],
+    val: [u8],
+) fails { LogfmtError } {
+    let pos: u64 = slice_begin_field(w, mut dst, key)?
+    pos = slice_put_byte(mut dst, pos, 0x3Du8)?
+    let next_pos: u64 = if needs_quoting(val) {
+        slice_put_quoted(mut dst, pos, val)?
+    } else {
+        slice_put_bytes(mut dst, pos, val)?
+    }
+    w.pos = next_pos
+    w.has_fields = true
+}
+
+/// Write a string `key=val` field into `dst` with auto-quoting and **0 heap allocations**.
+pub fn SliceLogfmtWriter.write_str(
+    mut w: SliceLogfmtWriter,
+    mut dst: [u8],
+    key: str,
+    val: str,
+) fails { LogfmtError } {
+    w.write_bytes(mut dst, key, val)?
+}
+
+/// Write a signed 64-bit integer `key=val` field into `dst` with **0 heap allocations**.
+@overflow(wrap)
+priv fn i64_magnitude(val: i64) -> u64 {
+    if val < 0i64 {
+        (0u64 - val.to_u64())
+    } else {
+        val.to_u64()
+    }
+}
+
+/// Write a signed 64-bit integer `key=val` field into `dst` with **0 heap allocations**.
+pub fn SliceLogfmtWriter.write_i64(
+    mut w: SliceLogfmtWriter,
+    mut dst: [u8],
+    key: str,
+    val: i64,
+) fails { LogfmtError } {
+    let pos: u64 = slice_begin_field(w, mut dst, key)?
+    pos = slice_put_byte(mut dst, pos, 0x3Du8)?
+    if val < 0i64 {
+        pos = slice_put_byte(mut dst, pos, 0x2Du8)?
+    }
+    let next_pos: u64 = slice_put_u64_dec(mut dst, pos, i64_magnitude(val))?
+    w.pos = next_pos
+    w.has_fields = true
+}
+
+/// Write an unsigned 64-bit integer `key=val` field into `dst` with **0 heap allocations**.
+pub fn SliceLogfmtWriter.write_u64(
+    mut w: SliceLogfmtWriter,
+    mut dst: [u8],
+    key: str,
+    val: u64,
+) fails { LogfmtError } {
+    let pos: u64 = slice_begin_field(w, mut dst, key)?
+    pos = slice_put_byte(mut dst, pos, 0x3Du8)?
+    let next_pos: u64 = slice_put_u64_dec(mut dst, pos, val)?
+    w.pos = next_pos
+    w.has_fields = true
+}
+
+/// Write an IEEE-754 `f64` `key=val` field into `dst` with **0 heap allocations**
+/// across all finite, subnormal, extreme, infinite, and `NaN` bit patterns.
+pub fn SliceLogfmtWriter.write_f64(
+    mut w: SliceLogfmtWriter,
+    mut dst: [u8],
+    key: str,
+    val: f64,
+) fails { LogfmtError } {
+    let pos: u64 = slice_begin_field(w, mut dst, key)?
+    pos = slice_put_byte(mut dst, pos, 0x3Du8)?
+    let bits: u64 = val.to_bits()
+    let neg: bool = (bits >> 63u64) != 0u64
+    let exp: u64 = (bits >> 52u64) & 0x7FFu64
+    let mant: u64 = bits & 0x000F_FFFF_FFFF_FFFFu64
+    let next_pos: u64 = if exp == 0x7FFu64 {
+        if mant != 0u64 {
+            slice_put_bytes(mut dst, pos, "NaN")?
+        } else if neg {
+            slice_put_bytes(mut dst, pos, "-inf")?
+        } else {
+            slice_put_bytes(mut dst, pos, "inf")?
+        }
+    } else {
+        let p2: u64 = if neg { slice_put_byte(mut dst, pos, 0x2Du8)? } else { pos }
+        // Non-negative shortest f64 decimal is always <= 23 bytes -> stays 100% inline in SSO `str`.
+        let abs_v: f64 = std.f64.from_bits(bits & 0x7FFF_FFFF_FFFF_FFFFu64)
+        let tmp: str = ""
+        std.text.push_f64_shortest_compact(mut tmp, abs_v)
+        slice_put_bytes(mut dst, p2, tmp)?
+    }
+    w.pos = next_pos
+    w.has_fields = true
+}
+
+/// Write a boolean `key=true` / `key=false` field into `dst` with **0 heap allocations**.
+pub fn SliceLogfmtWriter.write_bool(
+    mut w: SliceLogfmtWriter,
+    mut dst: [u8],
+    key: str,
+    val: bool,
+) fails { LogfmtError } {
+    let pos: u64 = slice_begin_field(w, mut dst, key)?
+    let next_pos: u64 = if val {
+        slice_put_bytes(mut dst, pos, "=true")?
+    } else {
+        slice_put_bytes(mut dst, pos, "=false")?
+    }
+    w.pos = next_pos
+    w.has_fields = true
+}
+
+/// Write a bare boolean flag (`key`) into `dst` with **0 heap allocations**.
+pub fn SliceLogfmtWriter.write_flag(
+    mut w: SliceLogfmtWriter,
+    mut dst: [u8],
+    key: str,
+) fails { LogfmtError } {
+    let next_pos: u64 = slice_begin_field(w, mut dst, key)?
+    w.pos = next_pos
+    w.has_fields = true
+}
+
+/// Write an explicit empty value (`key=""`) into `dst` with **0 heap allocations**.
+pub fn SliceLogfmtWriter.write_empty(
+    mut w: SliceLogfmtWriter,
+    mut dst: [u8],
+    key: str,
+) fails { LogfmtError } {
+    let pos: u64 = slice_begin_field(w, mut dst, key)?
+    let next_pos: u64 = slice_put_bytes(mut dst, pos, "=\"\"")?
+    w.pos = next_pos
+    w.has_fields = true
+}
+
+/// Write every pair in `rec` into `dst` with **0 heap allocations** (atomic rollback on overflow).
+pub fn SliceLogfmtWriter.write_record(
+    mut w: SliceLogfmtWriter,
+    mut dst: [u8],
+    rec: LogRecord,
+) fails { LogfmtError } {
+    let saved_pos: u64 = w.pos
+    let saved_fields: bool = w.has_fields
+    let i: u64 = 0u64
+    let n: u64 = rec.pairs.len()
+    while i < n {
+        let ok: bool = try {
+            if rec.pairs[i].val is .Some(v) {
+                w.write_str(mut dst, rec.pairs[i].key, v)?
+            } else {
+                w.write_flag(mut dst, rec.pairs[i].key)?
+            }
+            true
+        } catch {
+            LogfmtError { kind, offset, line, col } => {
+                w.pos = saved_pos
+                w.has_fields = saved_fields
+                fail LogfmtError { kind: kind, offset: offset, line: line, col: col }
+            },
+        }
+        let _ = ok
+        i += 1u64
+    }
+}
+
+/// Terminate the current log line in `dst` with `\n` and reset field separation state.
+pub fn SliceLogfmtWriter.finish_line(
+    mut w: SliceLogfmtWriter,
+    mut dst: [u8],
+) fails { LogfmtError } {
+    let next_pos: u64 = slice_put_byte(mut dst, w.pos, 0x0Au8)?
+    w.pos = next_pos
+    w.has_fields = false
+}

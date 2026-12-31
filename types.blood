@@ -1,0 +1,214 @@
+/// Owned `logfmt` record model (`LogPair`, `LogRecord`) and typed field accessors
+/// (`get`, `get_i64`, `get_u64`, `get_f64`, `get_bool`, `contains`).
+namespace logfmt_kv
+
+/// One owned `logfmt` key/value pair (`val: .None` represents a bare boolean flag).
+@derive(Eq, Show)
+pub struct LogPair {
+    pub key: str
+    pub val: Option<str>
+}
+
+/// Construct a [[LogPair]] from owned `key` and optional `val`.
+pub fn LogPair.new(move key: str, move val: Option<str>) -> LogPair {
+    LogPair { key: key, val: val }
+}
+
+/// Construct a [[LogPair]] with an explicit string value (`key=val`).
+pub fn LogPair.kv(move key: str, move val: str) -> LogPair {
+    LogPair { key: key, val: .Some(val) }
+}
+
+/// Construct a bare boolean flag [[LogPair]] (`key` with `val: .None`).
+pub fn LogPair.flag(move key: str) -> LogPair {
+    LogPair { key: key, val: .None }
+}
+
+/// Return `true` when `p` is a bare flag (`val is .None`).
+@inline(always)
+pub fn LogPair.is_flag(p: LogPair) -> bool {
+    p.val is .None
+}
+
+/// Owned representation of one parsed `logfmt` log line preserving pair order
+/// and duplicate keys.
+@derive(Eq, Show)
+pub struct LogRecord {
+    pub pairs: Vec<LogPair>
+}
+
+/// Construct an empty [[LogRecord]].
+pub fn LogRecord.new() -> LogRecord {
+    LogRecord { pairs: [] }
+}
+
+/// Construct an empty [[LogRecord]] pre-sized for `cap` pairs.
+pub fn LogRecord.with_capacity(cap: u64) -> LogRecord {
+    LogRecord { pairs: Vec.with_capacity<LogPair>(cap) }
+}
+
+/// Number of pairs in `r`.
+@inline(always)
+pub fn LogRecord.len(r: LogRecord) -> u64 {
+    r.pairs.len()
+}
+
+/// Return `true` when `r` contains no pairs.
+@inline(always)
+pub fn LogRecord.is_empty(r: LogRecord) -> bool {
+    r.pairs.is_empty()
+}
+
+/// Append `pair` to `r`.
+pub fn LogRecord.push(mut r: LogRecord, move pair: LogPair) {
+    r.pairs.push(move pair)
+}
+
+/// Append a key/value pair (`key=val`) to `r`.
+pub fn LogRecord.push_kv(mut r: LogRecord, move key: str, move val: str) {
+    r.pairs.push(LogPair.kv(move key, move val))
+}
+
+/// Append a bare boolean flag (`key`) to `r`.
+pub fn LogRecord.push_flag(mut r: LogRecord, move key: str) {
+    r.pairs.push(LogPair.flag(move key))
+}
+
+/// Find the index of the last pair with key `key` (last-write-wins).
+priv fn find_last_index(r: LogRecord, key: str) -> Option<u64> {
+    let i: u64 = r.pairs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if r.pairs[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Return `true` if `r` contains `key` (either with a value or as a bare flag).
+pub fn LogRecord.contains(r: LogRecord, key: str) -> bool {
+    find_last_index(r, key) is .Some(_)
+}
+
+/// Return `true` if the last occurrence of `key` is a bare flag (`val is .None`).
+pub fn LogRecord.is_flag(r: LogRecord, key: str) -> bool {
+    let .Some(idx) = find_last_index(r, key) else { return false }
+    r.pairs[idx].val is .None
+}
+
+/// Borrow the last [[LogPair]] matching `key` (last-write-wins).
+pub fn LogRecord.get_pair(r: LogRecord, key: str) -> Option<view LogPair> {
+    let .Some(idx) = find_last_index(r, key) else { return .None }
+    r.pairs.get_view(idx)
+}
+
+/// Borrow the string value of the last pair matching `key` (last-write-wins).
+/// Returns `.None` if `key` is absent or if the matching pair is a bare flag.
+pub fn LogRecord.get(r: LogRecord, key: str) -> Option<view str> {
+    let .Some(idx) = find_last_index(r, key) else { return .None }
+    if r.pairs[idx].val is .Some(v) {
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+/// Borrow the string value of the first pair matching `key`.
+pub fn LogRecord.get_first(r: LogRecord, key: str) -> Option<view str> {
+    let i: u64 = 0u64
+    let n: u64 = r.pairs.len()
+    while i < n {
+        if r.pairs[i].key == key {
+            if r.pairs[i].val is .Some(v) {
+                return .Some(v)
+            } else {
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Collect all string values (excluding bare flags) for `key` in order of appearance.
+pub fn LogRecord.get_all(r: LogRecord, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = r.pairs.len()
+    while i < n {
+        if r.pairs[i].key == key {
+            if r.pairs[i].val is .Some(v) {
+                out.push(v.clone())
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Parse the last value for `key` as a signed 64-bit decimal integer (`i64`).
+/// Returns `.None` when `key` is absent; fails `.InvalidNumber` when present as a
+/// bare flag or non-integer string.
+pub fn LogRecord.get_i64(r: LogRecord, key: str) -> Option<i64> fails { LogfmtError } {
+    let .Some(idx) = find_last_index(r, key) else { return .None }
+    let .Some(v) = r.pairs[idx].val else {
+        fail LogfmtError.new(.InvalidNumber, idx, 0u64, 0u64)
+    }
+    let parsed: i64 = std.num.parse_i64(v) catch {
+        std.Malformed { .. } => fail LogfmtError.new(.InvalidNumber, idx, 0u64, 0u64),
+        std.Overflow { .. } => fail LogfmtError.new(.InvalidNumber, idx, 0u64, 0u64),
+    }
+    .Some(parsed)
+}
+
+/// Parse the last value for `key` as an unsigned 64-bit decimal integer (`u64`).
+/// Returns `.None` when `key` is absent; fails `.InvalidNumber` when present as a
+/// bare flag, negative value, or non-integer string.
+pub fn LogRecord.get_u64(r: LogRecord, key: str) -> Option<u64> fails { LogfmtError } {
+    let .Some(idx) = find_last_index(r, key) else { return .None }
+    let .Some(v) = r.pairs[idx].val else {
+        fail LogfmtError.new(.InvalidNumber, idx, 0u64, 0u64)
+    }
+    let parsed: u64 = std.num.parse_u64(v) catch {
+        std.Malformed { .. } => fail LogfmtError.new(.InvalidNumber, idx, 0u64, 0u64),
+        std.Overflow { .. } => fail LogfmtError.new(.InvalidNumber, idx, 0u64, 0u64),
+    }
+    .Some(parsed)
+}
+
+/// Parse the last value for `key` as an IEEE-754 `f64` floating-point number.
+/// Returns `.None` when `key` is absent; fails `.InvalidNumber` when present as a
+/// bare flag or malformed float string.
+pub fn LogRecord.get_f64(r: LogRecord, key: str) -> Option<f64> fails { LogfmtError } {
+    let .Some(idx) = find_last_index(r, key) else { return .None }
+    let .Some(v) = r.pairs[idx].val else {
+        fail LogfmtError.new(.InvalidNumber, idx, 0u64, 0u64)
+    }
+    let parsed: f64 = std.num.parse_f64(v) catch {
+        std.Malformed { .. } => fail LogfmtError.new(.InvalidNumber, idx, 0u64, 0u64),
+    }
+    .Some(parsed)
+}
+
+/// Parse the last entry for `key` as a boolean.
+///
+/// Follows Heroku / `kr/logfmt` semantics:
+/// - Absent key -> `.None`
+/// - Bare flag (`key` with `val: .None`) -> `.Some(true)`
+/// - `"true"`, `"TRUE"`, `"True"`, `"1"` -> `.Some(true)`
+/// - `"false"`, `"FALSE"`, `"False"`, `"0"` -> `.Some(false)`
+/// - Any other value -> fails `.InvalidBool`
+pub fn LogRecord.get_bool(r: LogRecord, key: str) -> Option<bool> fails { LogfmtError } {
+    let .Some(idx) = find_last_index(r, key) else { return .None }
+    let .Some(v) = r.pairs[idx].val else {
+        return .Some(true)
+    }
+    if v == "true" || v == "TRUE" || v == "True" || v == "1" {
+        .Some(true)
+    } else if v == "false" || v == "FALSE" || v == "False" || v == "0" {
+        .Some(false)
+    } else {
+        fail LogfmtError.new(.InvalidBool, idx, 0u64, 0u64)
+    }
+}

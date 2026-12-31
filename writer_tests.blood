@@ -1,0 +1,218 @@
+/// Serializer and round-trip tests for `LogfmtWriter`, `SliceLogfmtWriter`,
+/// `is_valid_key`, and `needs_quoting`.
+namespace logfmt_kv
+
+test "is_valid_key_and_needs_quoting" {
+    assert is_valid_key("level")
+    assert is_valid_key("http.status_code")
+    assert is_valid_key("ƒ")
+    assert !is_valid_key("")
+    assert !is_valid_key("a b")
+    assert !is_valid_key("a=b")
+    assert !is_valid_key("a\"b")
+    assert !is_valid_key("a\tb")
+    let ctrl: [u8; 2] = [0x61u8, 0x07u8]
+    assert !is_valid_key(ctrl)
+
+    assert !needs_quoting("info")
+    assert !needs_quoting("/api/v2/items")
+    assert !needs_quoting("14.25")
+    assert !needs_quoting("José")
+    assert needs_quoting("")
+    assert needs_quoting("hello world")
+    assert needs_quoting("a=b")
+    assert needs_quoting("say \"hi\"")
+    assert needs_quoting("c:\\path")
+    assert needs_quoting("line1\nline2")
+    assert needs_quoting("col1\tcol2")
+    assert needs_quoting("cr\rhere")
+    let del_b: [u8; 1] = [0x7Fu8]
+    assert needs_quoting(del_b)
+}
+
+test "logfmt_writer_auto_quoting_and_escapes" {
+    let w: LogfmtWriter = LogfmtWriter.with_capacity(128u64)
+    w.write_str("level", "info")
+    w.write_str("path", "/api/v1/items")
+    w.write_str("query", "a=1&b=2")
+    w.write_str("msg", "hello \"world\"\nline\t2\\ok")
+    w.write_str("empty", "")
+    w.write_flag("cached")
+    w.finish_line()
+
+    let out: str = w.into_str()
+    assert out == "level=info path=/api/v1/items query=\"a=1&b=2\" msg=\"hello \\\"world\\\"\\nline\\t2\\\\ok\" empty=\"\" cached\n"
+
+    let rec: LogRecord = parse_line_strict_str(out)?
+    assert rec.len() == 6u64
+    assert rec.get("level") == .Some("info")
+    assert rec.get("path") == .Some("/api/v1/items")
+    assert rec.get("query") == .Some("a=1&b=2")
+    assert rec.get("msg") == .Some("hello \"world\"\nline\t2\\ok")
+    assert rec.get("empty") == .Some("")
+    assert rec.is_flag("cached")
+}
+
+test "logfmt_writer_typed_values_and_control_bytes" {
+    let w: LogfmtWriter = LogfmtWriter.new()
+    w.write_i64("min", -9223372036854775808i64)
+    w.write_i64("neg", -7i64)
+    w.write_u64("max", 18446744073709551615u64)
+    w.write_f64("lat", 14.25)
+    w.write_f64("neg_zero", -0.0)
+    w.write_f64("tiny", -2.2250738585072014e-308)
+    w.write_f64("nan", 0.0 / 0.0)
+    w.write_f64("pinf", 1.0 / 0.0)
+    w.write_f64("ninf", -1.0 / 0.0)
+    w.write_bool("ok", true)
+    w.write_bool("dry", false)
+    w.write_empty("err")
+    let raw_ctrl: [u8; 3] = [0x1Bu8, 0x5Bu8, 0x30u8]
+    w.write_bytes("ansi", raw_ctrl)
+    w.finish_line()
+
+    let out: str = w.into_str()
+    let rec: LogRecord = parse_line_strict_str(out)?
+    assert rec.get_i64("min")? == .Some(-9223372036854775808i64)
+    assert rec.get_i64("neg")? == .Some(-7i64)
+    assert rec.get_u64("max")? == .Some(18446744073709551615u64)
+    assert rec.get_f64("lat")? == .Some(14.25)
+    assert rec.get("tiny") == .Some("-2.2250738585072014e-308")
+    assert rec.get("nan") == .Some("NaN")
+    assert rec.get("pinf") == .Some("inf")
+    assert rec.get("ninf") == .Some("-inf")
+    assert rec.get_bool("ok")? == .Some(true)
+    assert rec.get_bool("dry")? == .Some(false)
+    assert rec.get("err") == .Some("")
+    assert rec.get("ansi") == .Some("\u{001b}[0")
+}
+
+test "slice_logfmt_writer_matches_logfmt_writer_byte_for_byte" {
+    let w: LogfmtWriter = LogfmtWriter.new()
+    w.write_str("ts", "2026-12-31T12:00:00Z")
+    w.write_str("level", "warn")
+    w.write_i64("delta", -123456i64)
+    w.write_u64("bytes", 987654321u64)
+    w.write_f64("ms", 0.00125)
+    w.write_f64("sub", -2.2250738585072014e-308)
+    w.write_bool("ok", true)
+    w.write_bool("fail", false)
+    w.write_flag("retryable")
+    w.write_empty("err")
+    w.write_str("msg", "quote \"here\"\nback \\ slash\ttab")
+    w.finish_line()
+
+    let dst: [u8; 512] = [0u8; 512]
+    let sw: SliceLogfmtWriter = SliceLogfmtWriter.new()
+    sw.write_str(mut dst, "ts", "2026-12-31T12:00:00Z")?
+    sw.write_str(mut dst, "level", "warn")?
+    sw.write_i64(mut dst, "delta", -123456i64)?
+    sw.write_u64(mut dst, "bytes", 987654321u64)?
+    sw.write_f64(mut dst, "ms", 0.00125)?
+    sw.write_f64(mut dst, "sub", -2.2250738585072014e-308)?
+    sw.write_bool(mut dst, "ok", true)?
+    sw.write_bool(mut dst, "fail", false)?
+    sw.write_flag(mut dst, "retryable")?
+    sw.write_empty(mut dst, "err")?
+    sw.write_str(mut dst, "msg", "quote \"here\"\nback \\ slash\ttab")?
+    sw.finish_line(mut dst)?
+
+    assert std.bytes.eq(w.view_of(), dst[0u64..sw.written()])
+}
+
+test "slice_logfmt_writer_buffer_too_small_and_rollback" {
+    let dst: [u8; 16] = [0u8; 16]
+    let sw: SliceLogfmtWriter = SliceLogfmtWriter.new()
+    sw.write_str(mut dst, "a", "1")?
+    assert sw.written() == 3u64
+
+    // Next write overflows 16-byte buffer; cursor must remain unchanged at 3.
+    let err: Option<LogfmtErrorKind> = try {
+        sw.write_str(mut dst, "long_key", "very long value here")?
+        .None
+    } catch {
+        LogfmtError { kind, .. } => .Some(kind),
+    }
+    assert err == .Some(.BufferTooSmall)
+    assert sw.written() == 3u64
+
+    // Subsequent small write still succeeds cleanly with proper space separator.
+    sw.write_i64(mut dst, "b", 2i64)?
+    assert std.bytes.eq(dst[0u64..sw.written()], "a=1 b=2")
+
+    // Atomic `write_record` rollback on overflow.
+    let rec: LogRecord = parse_line_strict_str("c=3 d=overflow_too_long_for_buffer")?
+    let before: u64 = sw.written()
+    let err2: Option<LogfmtErrorKind> = try {
+        sw.write_record(mut dst, rec)?
+        .None
+    } catch {
+        LogfmtError { kind, .. } => .Some(kind),
+    }
+    assert err2 == .Some(.BufferTooSmall)
+    assert sw.written() == before
+
+    sw.reset()
+    assert sw.written() == 0u64
+}
+
+test "writer_clear_and_multiline_record_round_trip" {
+    let r1: LogRecord = LogRecord.with_capacity(4u64)
+    r1.push_kv("svc", "edge")
+    r1.push_kv("msg", "hello \"a\"\nb")
+    r1.push_flag("fast")
+    r1.push_kv("err", "")
+
+    let r2: LogRecord = LogRecord.new()
+    r2.push_kv("svc", "db")
+    r2.push_kv("query", "SELECT * FROM t WHERE k=1")
+    r2.push_kv("ms", "3.5")
+
+    let w: LogfmtWriter = LogfmtWriter.new()
+    assert w.is_empty()
+    w.write_str("discard", "me")
+    assert !w.is_empty()
+    w.clear()
+    assert w.is_empty()
+
+    w.write_record(r1)
+    w.finish_line()
+    w.write_record(r2)
+    w.finish_line()
+
+    let bytes: std.bytes.Bytes = w.into_bytes()
+    let parsed: Vec<LogRecord> = parse_lines_strict(bytes.view_of())?
+    assert parsed.len() == 2u64
+    assert parsed[0u64] == r1
+    assert parsed[1u64] == r2
+}
+
+test "writer_consecutive_lines_reset_separator_and_special_floats" {
+    let w: LogfmtWriter = LogfmtWriter.new()
+    w.write_str("a", "1")
+    w.finish_line()
+    w.write_f64("z", 0.0)
+    w.write_f64("nz", -0.0)
+    w.write_f64("big", 1.7976931348623157e+308)
+    w.finish_line()
+    assert w.into_str() == "a=1\nz=0 nz=-0 big=1.7976931348623157e308\n"
+}
+
+test "slice_writer_write_bytes_and_empty_values_round_trip" {
+    let dst: [u8; 256] = [0u8; 256]
+    let sw: SliceLogfmtWriter = SliceLogfmtWriter.new()
+    sw.write_bytes(mut dst, "k1", "plain")?
+    sw.write_bytes(mut dst, "k2", "has space")?
+    sw.write_bytes(mut dst, "k3", "a=b")?
+    sw.write_bytes(mut dst, "k4", "")?
+    sw.write_flag(mut dst, "flag")?
+    sw.finish_line(mut dst)?
+
+    let rec: LogRecord = parse_line_strict(dst[0u64..sw.written()])?
+    assert rec.len() == 5u64
+    assert rec.get("k1") == .Some("plain")
+    assert rec.get("k2") == .Some("has space")
+    assert rec.get("k3") == .Some("a=b")
+    assert rec.get("k4") == .Some("")
+    assert rec.is_flag("flag")
+}

@@ -1,0 +1,216 @@
+/// Owned DOM parsers (`parse`, `parse_compat`, `parse_line`, `parse_line_strict`,
+/// `parse_lines`, `parse_lines_strict`) built over the zero-alloc streaming engine.
+namespace logfmt_kv
+
+/// Materialize an owned `str` from `data[span.start..span.end]`, replacing any
+/// invalid UTF-8 sequences lossily in lenient mode.
+priv fn span_to_str_lossy(data: [u8], span: Span) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(span.len())
+    out.push_bytes(data[span.start..span.end])
+    out.into_str_lossy()
+}
+
+/// Materialize an owned `str` from a [[ValueView]] in lenient/compat mode.
+priv fn value_to_str_lossy(v: ValueView, data: [u8], compat: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v.raw.len())
+    v.push_unescaped_mode(data, compat, mut out)
+    out.into_str_lossy()
+}
+
+/// Strip a single trailing `\n` (and preceding `\r`) from a single-line input slice.
+@inline
+priv fn trim_single_line_eol(input: [u8]) -> Span {
+    let end: u64 = input.len()
+    if end > 0u64 && input[end - 1u64] == 0x0Au8 {
+        end -= 1u64
+        if end > 0u64 && input[end - 1u64] == 0x0Du8 {
+            end -= 1u64
+        }
+    }
+    Span.new(0u64, end)
+}
+
+/// Parse a single `logfmt` line into a [[LogRecord]] using lenient standard
+/// (`kr/logfmt` + `logfmt 0.0.2`) semantics.
+pub fn parse_line(input: [u8]) -> LogRecord {
+    let span: Span = trim_single_line_eol(input)
+    let rec: LogRecord = LogRecord.new()
+    let it: LogfmtPairIter = LogfmtPairIter.from_span(span, 1u64, .Lenient)
+    loop {
+        let .Some(pv) = it.next(input) else { break }
+        let k: str = span_to_str_lossy(input, pv.key)
+        if pv.value is .Some(vv) {
+            let v: str = value_to_str_lossy(vv, input, false)
+            rec.push_kv(move k, move v)
+        } else {
+            rec.push_flag(move k)
+        }
+    }
+    rec
+}
+
+/// Parse a single `str` `logfmt` line into a [[LogRecord]] (lenient mode).
+pub fn parse_line_str(input: str) -> LogRecord {
+    parse_line(input)
+}
+
+/// Parse a single `str` `logfmt` line into `Vec<LogPair>`, mirroring Rust `logfmt::parse`.
+pub fn parse(input: str) -> Vec<LogPair> {
+    let rec: LogRecord = parse_line(input)
+    rec.pairs
+}
+
+/// Parse a single `str` line using the exact literal Rust `logfmt 0.0.2`
+/// character state machine (reproducing all upstream edge-case behaviors
+/// including trailing spaces, mid-line empty values, and consecutive `\\`).
+pub fn parse_compat(input: str) -> Vec<LogPair> {
+    let pairs: Vec<LogPair> = []
+    let has_pending_key: bool = false
+    let pending_key: str = ""
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let escape: bool = false
+    let garbage: bool = false
+    let quoted: bool = false
+
+    let raw: [u8] = input
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if !quoted && b == 0x20u8 {
+            if !buf.is_empty() {
+                if !garbage {
+                    let s: str = buf.into_str_lossy()
+                    buf = std.bytes.Bytes.new()
+                    if has_pending_key {
+                        let k: str = pending_key.clone()
+                        pairs.push(LogPair.kv(move k, move s))
+                        has_pending_key = false
+                        pending_key = ""
+                    } else {
+                        pairs.push(LogPair.flag(move s))
+                    }
+                } else {
+                    buf.clear()
+                }
+            }
+            garbage = false
+        } else if !quoted && b == 0x3Du8 {
+            if !buf.is_empty() {
+                pending_key = buf.into_str_lossy()
+                buf = std.bytes.Bytes.new()
+                has_pending_key = true
+            } else {
+                garbage = true
+            }
+        } else if quoted && b == 0x5Cu8 {
+            escape = true
+        } else if b == 0x22u8 {
+            if escape {
+                buf.push_byte(0x22u8)
+                escape = false
+            } else {
+                quoted = !quoted
+            }
+        } else {
+            if escape {
+                buf.push_byte(0x5Cu8)
+                escape = false
+            }
+            buf.push_byte(b)
+        }
+        i += 1u64
+    }
+
+    if !garbage {
+        let s: str = buf.into_str_lossy()
+        if has_pending_key {
+            let k: str = pending_key.clone()
+            pairs.push(LogPair.kv(move k, move s))
+        } else {
+            pairs.push(LogPair.flag(move s))
+        }
+    }
+
+    pairs
+}
+
+/// Parse a single `logfmt` line into a [[LogRecord]] with strict validation.
+pub fn parse_line_strict(input: [u8]) -> LogRecord fails { LogfmtError } {
+    let span: Span = trim_single_line_eol(input)
+    let rec: LogRecord = LogRecord.new()
+    let it: LogfmtPairIter = LogfmtPairIter.from_span(span, 1u64, .Strict)
+    loop {
+        let .Some(pv) = it.next_strict(input)? else { break }
+        let k: str = std.bytes.to_str(input[pv.key.start..pv.key.end]) catch {
+            std.Malformed { at } => fail LogfmtError.new(.InvalidUtf8, pv.key.start + at, 1u64, pv.col + at),
+        }
+        if pv.value is .Some(vv) {
+            let v: str = vv.to_str(input)?
+            rec.push_kv(move k, move v)
+        } else {
+            rec.push_flag(move k)
+        }
+    }
+    rec
+}
+
+/// Parse a single `str` `logfmt` line into a [[LogRecord]] with strict validation.
+pub fn parse_line_strict_str(input: str) -> LogRecord fails { LogfmtError } {
+    parse_line_strict(input)?
+}
+
+/// Parse all non-empty lines of a multi-line `logfmt` stream in lenient mode.
+pub fn parse_lines(input: [u8]) -> Vec<LogRecord> {
+    let out: Vec<LogRecord> = []
+    let lines: LogfmtLineIter = LogfmtLineIter.new(input)
+    loop {
+        let .Some(lv) = lines.next(input) else { break }
+        if lv.is_empty() {
+            continue
+        }
+        let rec: LogRecord = LogRecord.new()
+        let pit: LogfmtPairIter = lv.pairs(.Lenient)
+        loop {
+            let .Some(pv) = pit.next(input) else { break }
+            let k: str = span_to_str_lossy(input, pv.key)
+            if pv.value is .Some(vv) {
+                let v: str = value_to_str_lossy(vv, input, false)
+                rec.push_kv(move k, move v)
+            } else {
+                rec.push_flag(move k)
+            }
+        }
+        out.push(move rec)
+    }
+    out
+}
+
+/// Parse all non-empty lines of a multi-line `logfmt` stream in strict mode,
+/// reporting exact 1-based line numbers and columns on any syntax or UTF-8 error.
+pub fn parse_lines_strict(input: [u8]) -> Vec<LogRecord> fails { LogfmtError } {
+    let out: Vec<LogRecord> = []
+    let lines: LogfmtLineIter = LogfmtLineIter.new(input)
+    loop {
+        let .Some(lv) = lines.next(input) else { break }
+        if lv.is_empty() {
+            continue
+        }
+        let rec: LogRecord = LogRecord.new()
+        let pit: LogfmtPairIter = lv.pairs(.Strict)
+        loop {
+            let .Some(pv) = pit.next_strict(input)? else { break }
+            let k: str = std.bytes.to_str(input[pv.key.start..pv.key.end]) catch {
+                std.Malformed { at } => fail LogfmtError.new(.InvalidUtf8, pv.key.start + at, lv.line_num, pv.col + at),
+            }
+            if pv.value is .Some(vv) {
+                let v: str = vv.to_str(input)?
+                rec.push_kv(move k, move v)
+            } else {
+                rec.push_flag(move k)
+            }
+        }
+        out.push(move rec)
+    }
+    out
+}

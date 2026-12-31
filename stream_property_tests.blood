@@ -1,0 +1,468 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// tests, differential proofs (streaming vs owned), and arbitrary-byte zero-trap
+/// fuzz tests for `logfmt_kv`.
+namespace logfmt_kv
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_line_and_pair_iter(doc: [u8], strict: bool) -> u64 fails { LogfmtError } {
+    let lines: LogfmtLineIter = LogfmtLineIter.new(doc)
+    let acc: u64 = 0u64
+    loop {
+        let .Some(lv) = lines.next_non_empty(doc) else { break }
+        if strict {
+            let pit: LogfmtPairIter = lv.pairs(.Strict)
+            loop {
+                let .Some(pv) = pit.next_strict(doc)? else { break }
+                acc = (acc * 31u64) ^ pv.key.len() ^ pv.line ^ pv.col
+                if pv.value is .Some(vv) {
+                    acc = (acc * 17u64) ^ vv.raw.len() ^ (if vv.quoted { 1u64 } else { 0u64 })
+                }
+            }
+        } else {
+            let pit: LogfmtPairIter = lv.pairs(.Lenient)
+            loop {
+                let .Some(pv) = pit.next(doc) else { break }
+                acc = (acc * 31u64) ^ pv.key.len() ^ pv.line ^ pv.col
+                if pv.value is .Some(vv) {
+                    acc = (acc * 17u64) ^ vv.raw.len()
+                }
+            }
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_unescape_ops(line: [u8]) -> u64 fails { LogfmtError } {
+    let pit: LogfmtPairIter = LogfmtPairIter.new_strict(line)
+    let scratch: [u8; 128] = [0u8; 128]
+    let total: u64 = 0u64
+    loop {
+        let .Some(pv) = pit.next_strict(line)? else { break }
+        if pv.value is .Some(vv) {
+            let it: UnescapeIter = UnescapeIter.new(vv)
+            loop {
+                let .Some(seg) = next_unescaped_segment(mut it, line) else { break }
+                match seg {
+                    .Slice { span } => total += span.len(),
+                    .Byte { .. } => total += 1u64,
+                    .Utf8 { len, .. } => total += len.to_u64(),
+                }
+            }
+            let n: u64 = unescape_value_into(vv, line, mut scratch)?
+            if vv.eq_bytes(line, scratch[0u64..n]) {
+                total += n
+            }
+        }
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_summary_both(doc: [u8]) -> u64 fails { LogfmtError } {
+    let s1: LogfmtSummary = scan_logfmt_summary(doc)
+    let s2: LogfmtSummary = scan_logfmt_summary_strict(doc)?
+    assert s1 == s2
+    s1.pairs + s1.value_bytes
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_fold_both(doc: [u8]) -> u64 fails { LogfmtError } {
+    let h1: u64 = fold_logfmt_stream(doc, 0xcbf2_9ce4_8422_2325u64)
+    let h2: u64 = fold_logfmt_stream_strict(doc, 0xcbf2_9ce4_8422_2325u64)?
+    assert h1 == h2
+    h1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_slice_writer_all() -> u64 fails { LogfmtError } {
+    let dst: [u8; 512] = [0u8; 512]
+    let sw: SliceLogfmtWriter = SliceLogfmtWriter.new()
+    sw.write_str(mut dst, "svc", "api-gw")?
+    sw.write_str(mut dst, "msg", "hello \"world\"\nwith \\backslash\\ and\ttab")?
+    sw.write_i64(mut dst, "min", -9223372036854775808i64)?
+    sw.write_u64(mut dst, "max", 18446744073709551615u64)?
+    sw.write_f64(mut dst, "lat", 14.25)?
+    sw.write_f64(mut dst, "sub", -2.2250738585072014e-308)?
+    sw.write_f64(mut dst, "big", 1.7976931348623157e+308)?
+    sw.write_f64(mut dst, "nan", 0.0 / 0.0)?
+    sw.write_f64(mut dst, "ninf", -1.0 / 0.0)?
+    sw.write_bool(mut dst, "ok", true)?
+    sw.write_bool(mut dst, "dry", false)?
+    sw.write_flag(mut dst, "retryable")?
+    sw.write_empty(mut dst, "err")?
+    sw.finish_line(mut dst)?
+    sw.written()
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_compat_iter(line: [u8]) -> u64 {
+    let pit: LogfmtPairIter = LogfmtPairIter.with_mode(line, .Compat)
+    let acc: u64 = 0u64
+    loop {
+        let .Some(pv) = pit.next(line) else { break }
+        acc = (acc * 31u64) ^ pv.key.len()
+        if pv.value is .Some(vv) {
+            let it: UnescapeIter = UnescapeIter.new_compat(vv)
+            loop {
+                let .Some(seg) = next_unescaped_segment(mut it, line) else { break }
+                match seg {
+                    .Slice { span } => acc ^= span.len(),
+                    .Byte { byte } => acc ^= byte.to_u64(),
+                    .Utf8 { len, .. } => acc ^= len.to_u64(),
+                }
+            }
+        }
+    }
+    acc
+}
+
+test "budget_zero_alloc_line_and_pair_iter" {
+    let doc: str = "ts=2026-12-31T12:00:00Z level=info svc=edge status=200 retryable msg=\"ok \\\"yes\\\" \\\\done\\\\\" err=\"\"\n\nts=2026-12-31T12:00:01Z level=error code=E500 ƒ=2h3s tail=\r\n"
+    let s1: u64 = zero_alloc_line_and_pair_iter(doc, false)?
+    let s2: u64 = zero_alloc_line_and_pair_iter(doc, true)?
+    assert s1 != 0u64
+    assert s2 != 0u64
+}
+
+test "budget_zero_alloc_unescape_segments_and_into" {
+    let line: str = "a=plain b=\"quoted\" c=\"esc \\\"q\\\" \\\\ \\n\\r\\t \\u00e9\""
+    let total: u64 = zero_alloc_unescape_ops(line)?
+    assert total > 30u64
+}
+
+test "budget_zero_alloc_scan_logfmt_summary" {
+    let doc: str = "a=1 b=\"two words\" c=\"e\\\"x\" flag empty=\n\nd=4\n"
+    let score: u64 = zero_alloc_summary_both(doc)?
+    assert score > 10u64
+}
+
+test "budget_zero_alloc_fold_logfmt_stream" {
+    let doc: str = "level=info status=200 cached msg=\"hello \\\"world\\\" \\\\ok\\\\\" err=\"\"\nlevel=warn status=429 retryable\n"
+    let h: u64 = zero_alloc_fold_both(doc)?
+    assert h != 0u64
+}
+
+test "budget_zero_alloc_slice_logfmt_writer" {
+    let n: u64 = zero_alloc_slice_writer_all()?
+    assert n > 120u64
+}
+
+test "budget_zero_alloc_compat_iter" {
+    let line: str = "a=1 b=\"bar\" ƒ=2h3s r=\"esc\t\" d x=\"f(\\\"x\\\")\""
+    assert zero_alloc_compat_iter(line) != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property & Differential Tests
+// ---------------------------------------------------------------------------
+
+priv fn pick_key(mut t: std.Tape) -> str {
+    let keys: [str; 12] = [
+        "ts",
+        "level",
+        "svc",
+        "msg",
+        "status",
+        "latency_ms",
+        "path",
+        "err",
+        "retryable",
+        "cached",
+        "ƒ",
+        "http.method",
+    ]
+    keys[t.pick(12u64)].clone()
+}
+
+priv fn pick_val(mut t: std.Tape) -> str {
+    let vals: [str; 14] = [
+        "",
+        "info",
+        "200",
+        "14.25",
+        "/api/v2/items",
+        "/api/v2/items?a=1&b=2",
+        "hello world",
+        "quote \"inside\" text",
+        "slash \\ path \\ end\\",
+        "line1\nline2\r\ttab",
+        "José Müller 🚀",
+        "true",
+        "-42",
+        "C:\\logs\\app.log",
+    ]
+    vals[t.pick(14u64)].clone()
+}
+
+priv fn gen_record(mut t: std.Tape) -> LogRecord {
+    let count: u64 = 1u64 + t.pick(8u64)
+    let rec: LogRecord = LogRecord.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let k: str = pick_key(mut t)
+        if t.pick(5u64) == 0u64 {
+            rec.push_flag(move k)
+        } else {
+            let v: str = pick_val(mut t)
+            rec.push_kv(move k, move v)
+        }
+        i += 1u64
+    }
+    rec
+}
+
+@overflow(wrap)
+priv fn manual_owned_fold(recs: Vec<LogRecord>, init: u64) -> u64 {
+    let h: u64 = init
+    let line_count: u64 = recs.len()
+    let total_pairs: u64 = 0u64
+    let i: u64 = 0u64
+    while i < line_count {
+        let pcount: u64 = recs[i].pairs.len()
+        let j: u64 = 0u64
+        while j < pcount {
+            let kb: [u8] = recs[i].pairs[j].key
+            h = (h ^ kb.len()) * FNV_PRIME
+            let bi: u64 = 0u64
+            while bi < kb.len() {
+                h = (h ^ kb[bi].to_u64()) * FNV_PRIME
+                bi += 1u64
+            }
+            if recs[i].pairs[j].val is .Some(v) {
+                let vb: [u8] = v
+                h = (h ^ 1u64) * FNV_PRIME
+                let vi: u64 = 0u64
+                while vi < vb.len() {
+                    h = (h ^ vb[vi].to_u64()) * FNV_PRIME
+                    vi += 1u64
+                }
+                h = (h ^ vb.len()) * FNV_PRIME
+            } else {
+                h = (h ^ 0u64) * FNV_PRIME
+            }
+            j += 1u64
+        }
+        total_pairs += pcount
+        h = (h ^ pcount) * FNV_PRIME
+        i += 1u64
+    }
+    h = (h ^ line_count) * FNV_PRIME
+    (h ^ total_pairs) * FNV_PRIME
+}
+
+test "prop_writer_and_strict_parser_round_trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let lines_n: u64 = 1u64 + t.pick(5u64)
+    let expected: Vec<LogRecord> = []
+    let w: LogfmtWriter = LogfmtWriter.new()
+    let i: u64 = 0u64
+    while i < lines_n {
+        let rec: LogRecord = gen_record(mut t)
+        w.write_record(rec)
+        w.finish_line()
+        expected.push(move rec)
+        i += 1u64
+    }
+    let raw: [u8] = w.view_of()
+    let parsed: Vec<LogRecord> = parse_lines_strict(raw)?
+    assert parsed == expected
+}
+
+test "prop_slice_writer_matches_owned_writer" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let rec: LogRecord = gen_record(mut t)
+    let w: LogfmtWriter = LogfmtWriter.new()
+    w.write_record(rec)
+    w.finish_line()
+
+    let dst: [u8; 1024] = [0u8; 1024]
+    let sw: SliceLogfmtWriter = SliceLogfmtWriter.new()
+    sw.write_record(mut dst, rec)?
+    sw.finish_line(mut dst)?
+
+    assert std.bytes.eq(w.view_of(), dst[0u64..sw.written()])
+}
+
+test "prop_streaming_fold_matches_owned_parse_and_summary" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let lines_n: u64 = 1u64 + t.pick(5u64)
+    let w: LogfmtWriter = LogfmtWriter.new()
+    let i: u64 = 0u64
+    while i < lines_n {
+        let rec: LogRecord = gen_record(mut t)
+        w.write_record(rec)
+        w.finish_line()
+        if t.pick(3u64) == 0u64 {
+            w.buf.push_byte(0x0Au8)
+        }
+        i += 1u64
+    }
+    let raw: [u8] = w.view_of()
+    let owned: Vec<LogRecord> = parse_lines_strict(raw)?
+    let owned_lenient: Vec<LogRecord> = parse_lines(raw)
+    assert owned == owned_lenient
+
+    let init: u64 = 0xcbf2_9ce4_8422_2325u64
+    let h_manual: u64 = manual_owned_fold(owned, init)
+    let h_stream: u64 = fold_logfmt_stream(raw, init)
+    let h_strict: u64 = fold_logfmt_stream_strict(raw, init)?
+    assert h_stream == h_manual
+    assert h_strict == h_manual
+
+    let sum1: LogfmtSummary = scan_logfmt_summary(raw)
+    let sum2: LogfmtSummary = scan_logfmt_summary_strict(raw)?
+    assert sum1 == sum2
+    assert sum1.lines == lines_n
+}
+
+test "prop_unescape_into_matches_owned_str" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let rec: LogRecord = gen_record(mut t)
+    let w: LogfmtWriter = LogfmtWriter.new()
+    w.write_record(rec)
+    let raw: [u8] = w.view_of()
+
+    let pit: LogfmtPairIter = LogfmtPairIter.new_strict(raw)
+    let scratch: [u8; 256] = [0u8; 256]
+    let idx: u64 = 0u64
+    loop {
+        let .Some(pv) = pit.next_strict(raw)? else { break }
+        assert std.bytes.eq(pv.key_bytes(raw), rec.pairs[idx].key)
+        if pv.value is .Some(vv) {
+            let .Some(want) = rec.pairs[idx].val else { assert false }
+            let n: u64 = unescape_value_into(vv, raw, mut scratch)?
+            assert std.bytes.eq(scratch[0u64..n], want)
+            assert vv.eq_bytes(raw, want)
+        } else {
+            assert rec.pairs[idx].val is .None
+        }
+        idx += 1u64
+    }
+    assert idx == rec.pairs.len()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Arbitrary-Byte Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn gen_arbitrary_bytes(mut t: std.Tape, max_len: u64) -> std.bytes.Bytes {
+    let len: u64 = t.pick(max_len + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        b.push_byte(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    b
+}
+
+priv fn gen_logfmt_soup(mut t: std.Tape, max_len: u64) -> std.bytes.Bytes {
+    let alphabet: [u8; 16] = [
+        0x61u8, 0x62u8, 0x3Du8, 0x22u8,
+        0x5Cu8, 0x20u8, 0x09u8, 0x0Au8,
+        0x0Du8, 0x6Eu8, 0x74u8, 0x75u8,
+        0x30u8, 0x00u8, 0x7Fu8, 0xC3u8,
+    ]
+    let len: u64 = t.pick(max_len + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        b.push_byte(alphabet[t.pick(16u64)])
+        i += 1u64
+    }
+    b
+}
+
+test "fuzz_arbitrary_bytes_lenient_and_compat_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let b: std.bytes.Bytes = gen_arbitrary_bytes(mut t, 96u64)
+    let raw: [u8] = b.view_of()
+
+    let sum: LogfmtSummary = scan_logfmt_summary(raw)
+    let recs: Vec<LogRecord> = parse_lines(raw)
+    assert sum.lines == recs.len()
+    assert sum.flags <= sum.pairs
+    let h1: u64 = fold_logfmt_stream(raw, 0xcbf2_9ce4_8422_2325u64)
+    let h2: u64 = fold_logfmt_stream(raw, 0xcbf2_9ce4_8422_2325u64)
+    assert h1 == h2
+
+    let compat_pairs: u64 = 0u64
+    let lines: LogfmtLineIter = LogfmtLineIter.new(raw)
+    loop {
+        let .Some(lv) = lines.next(raw) else { break }
+        let pit: LogfmtPairIter = lv.pairs(.Compat)
+        loop {
+            let .Some(pv) = pit.next(raw) else { break }
+            compat_pairs += 1u64
+            if pv.value is .Some(vv) {
+                let it: UnescapeIter = UnescapeIter.new_compat(vv)
+                loop {
+                    let .Some(_) = next_unescaped_segment(mut it, raw) else { break }
+                }
+            }
+        }
+    }
+    assert compat_pairs <= raw.len() + sum.lines + sum.empty_lines + 1u64
+}
+
+test "fuzz_arbitrary_bytes_strict_never_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let b: std.bytes.Bytes = gen_arbitrary_bytes(mut t, 96u64)
+    let raw: [u8] = b.view_of()
+
+    let ok_sum: bool = try { let _ = scan_logfmt_summary_strict(raw)?; true } catch { LogfmtError { .. } => false }
+    let ok_fold: bool = try { let _ = fold_logfmt_stream_strict(raw, 0xcbf2_9ce4_8422_2325u64)?; true } catch { LogfmtError { .. } => false }
+    let ok_parse: bool = try { let _ = parse_lines_strict(raw)?; true } catch { LogfmtError { .. } => false }
+    assert ok_sum == ok_parse
+    assert ok_sum == ok_fold
+}
+
+test "fuzz_logfmt_syntax_soup_never_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let b: std.bytes.Bytes = gen_logfmt_soup(mut t, 96u64)
+    let raw: [u8] = b.view_of()
+    let scratch: [u8; 128] = [0u8; 128]
+
+    let seen_pairs: u64 = 0u64
+    let lines: LogfmtLineIter = LogfmtLineIter.new(raw)
+    loop {
+        let .Some(lv) = lines.next(raw) else { break }
+        if lv.is_empty() {
+            continue
+        }
+        let pit: LogfmtPairIter = lv.pairs(.Lenient)
+        loop {
+            let .Some(pv) = pit.next(raw) else { break }
+            seen_pairs += 1u64
+            if pv.value is .Some(vv) {
+                let n: u64 = unescape_value_into(vv, raw, mut scratch) catch { LogfmtError { .. } => 0u64 }
+                assert n <= 128u64
+                assert vv.eq_bytes(raw, scratch[0u64..n])
+            }
+        }
+    }
+
+    let sum: LogfmtSummary = scan_logfmt_summary(raw)
+    assert seen_pairs == sum.pairs
+    let ok_strict: bool = try { let _ = parse_lines_strict(raw)?; true } catch { LogfmtError { .. } => false }
+    let ok_fold: bool = try { let _ = fold_logfmt_stream_strict(raw, 0xcbf2_9ce4_8422_2325u64)?; true } catch { LogfmtError { .. } => false }
+    assert ok_strict == ok_fold
+}
+
+test "fuzz_parse_compat_utf8_soup_never_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let b: std.bytes.Bytes = gen_logfmt_soup(mut t, 64u64)
+    let s: str = b.into_str_lossy()
+    let c1: Vec<LogPair> = parse_compat(s)
+    let c2: Vec<LogPair> = parse_compat(s)
+    assert c1 == c2
+    let p1: Vec<LogPair> = parse(s)
+    assert p1.len() <= s.len() + 1u64
+}

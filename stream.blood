@@ -1,0 +1,1268 @@
+/// Zero-allocation SIMD streaming parser, unescaper, summarizer, and FNV-1a
+/// stream folder for `logfmt` structured logs.
+///
+/// Every iterator, view, and segment in this module is `@derive(Copy)`, and
+/// every streaming scanner, summary, and fold routine is proven to perform
+/// **0 heap allocations** under `@budget(max_heap_allocs: 0)` in the Blood BIR VM.
+namespace logfmt_kv
+
+// ---------------------------------------------------------------------------
+// SIMD Nibble Tables (0 false positives — disjoint by high nibble)
+//
+// KEY_STOP matches:
+//   - 0x00..0x1F (ASCII control chars incl. '\t', '\n', '\r') : hi in {0, 1} -> bit 0x01
+//   - 0x20 (' ') and 0x22 ('"')                               : hi = 2, lo in {0, 2} -> bit 0x02
+//   - 0x3D ('=')                                              : hi = 3, lo = 13 -> bit 0x04
+//   - 0x7F (DEL)                                              : hi = 7, lo = 15 -> bit 0x08
+// ---------------------------------------------------------------------------
+
+const KEY_STOP_LO: [u8; 16] = [
+    0x03u8, 0x01u8, 0x03u8, 0x01u8,
+    0x01u8, 0x01u8, 0x01u8, 0x01u8,
+    0x01u8, 0x01u8, 0x01u8, 0x01u8,
+    0x01u8, 0x05u8, 0x01u8, 0x09u8,
+]
+
+const KEY_STOP_HI: [u8; 16] = [
+    0x01u8, 0x01u8, 0x02u8, 0x04u8,
+    0x00u8, 0x00u8, 0x00u8, 0x08u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+// QUOTED_STRICT_STOP matches:
+//   - 0x00 (NUL), 0x0A ('\n'), 0x0D ('\r') : hi = 0, lo in {0, 10, 13} -> bit 0x01
+//   - 0x22 ('"')                           : hi = 2, lo = 2            -> bit 0x02
+//   - 0x5C ('\')                           : hi = 5, lo = 12           -> bit 0x04
+const QUOTED_STRICT_LO: [u8; 16] = [
+    0x01u8, 0x00u8, 0x02u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x01u8, 0x00u8,
+    0x04u8, 0x01u8, 0x00u8, 0x00u8,
+]
+
+const QUOTED_STRICT_HI: [u8; 16] = [
+    0x01u8, 0x00u8, 0x02u8, 0x00u8,
+    0x00u8, 0x04u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+
+@inline(always)
+priv fn is_pair_sep(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8
+}
+
+@inline(always)
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        .Some((b - 0x30u8).to_u32())
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        .Some((b - 0x61u8 + 10u8).to_u32())
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        .Some((b - 0x41u8 + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Decode 4 hexadecimal digits at `data[at..at+4]` as a valid non-surrogate BMP scalar.
+@inline
+priv fn decode_hex4_scalar(data: [u8], at: u64, end: u64) -> Option<u32> {
+    if at + 4u64 > end {
+        return .None
+    }
+    let .Some(h0) = hex_val(data[at]) else { return .None }
+    let .Some(h1) = hex_val(data[at + 1u64]) else { return .None }
+    let .Some(h2) = hex_val(data[at + 2u64]) else { return .None }
+    let .Some(h3) = hex_val(data[at + 3u64]) else { return .None }
+    let cp: u32 = (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+    if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+        return .None
+    }
+    .Some(cp)
+}
+
+/// Encode a BMP Unicode scalar (`<= 0xFFFF`, non-surrogate) into a 4-byte stack array.
+@inline
+priv fn encode_bmp_utf8(cp: u32) -> ([u8; 4], u8) {
+    let out: [u8; 4] = [0u8; 4]
+    if cp < 0x80u32 {
+        out[0u64] = cp.to_u8()
+        (out, 1u8)
+    } else if cp < 0x800u32 {
+        out[0u64] = (0xC0u32 | (cp >> 6u32)).to_u8()
+        out[1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        (out, 2u8)
+    } else {
+        out[0u64] = (0xE0u32 | (cp >> 12u32)).to_u8()
+        out[1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        out[2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        (out, 3u8)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Views & Unescaping
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a parsed `logfmt` value inside the input buffer.
+///
+/// For unquoted values, `raw` spans the exact value bytes (`quoted == false`,
+/// `has_escapes == false`). For quoted values, `raw` spans the inner bytes
+/// between the opening and closing `"` delimiters; when `has_escapes == false`,
+/// `raw.slice(data)` is already the exact decoded value with zero copying.
+@derive(Copy, Eq, Show)
+pub struct ValueView {
+    pub raw: Span
+    pub quoted: bool
+    pub has_escapes: bool
+}
+
+/// Construct an unquoted [[ValueView]].
+@inline(always)
+pub fn ValueView.unquoted(raw: Span) -> ValueView {
+    ValueView { raw: raw, quoted: false, has_escapes: false }
+}
+
+/// Construct a quoted [[ValueView]] with no escape sequences.
+@inline(always)
+pub fn ValueView.quoted_plain(raw: Span) -> ValueView {
+    ValueView { raw: raw, quoted: true, has_escapes: false }
+}
+
+/// Construct a quoted [[ValueView]] containing one or more escape sequences.
+@inline(always)
+pub fn ValueView.quoted_escaped(raw: Span) -> ValueView {
+    ValueView { raw: raw, quoted: true, has_escapes: true }
+}
+
+@inline(always)
+priv fn make_quoted_view(start: u64, end: u64, has_escapes: bool) -> ValueView {
+    ValueView { raw: Span.new(start, end), quoted: true, has_escapes: has_escapes }
+}
+
+/// Borrow the raw inner bytes of `v` from `data`.
+@inline(always)
+pub fn ValueView.as_raw_bytes(v: ValueView, data: [u8]) -> [u8] {
+    data[v.raw.start..v.raw.end]
+}
+
+/// Return `true` when the raw value slice is empty (`""` or `k=`).
+@inline(always)
+pub fn ValueView.is_empty(v: ValueView) -> bool {
+    v.raw.is_empty()
+}
+
+/// Return `true` when `v` contains escape sequences requiring decoding.
+@inline(always)
+pub fn ValueView.needs_unescape(v: ValueView) -> bool {
+    v.quoted && v.has_escapes
+}
+
+/// One decoded piece yielded by [[UnescapeIter]] / [[next_unescaped_segment]].
+@derive(Copy, Eq, Show)
+pub enum UnescapedSegment {
+    /// Contiguous raw byte slice `data[span.start..span.end]` needing no transform.
+    Slice { pub span: Span }
+    /// Single decoded ASCII byte produced by an escape sequence (`"`, `\`, `\n`, `\r`, `\t`).
+    Byte { pub byte: u8 }
+    /// Multi-byte UTF-8 sequence produced by a `\uXXXX` escape (`bytes[0..len]`).
+    Utf8 { pub bytes: [u8; 4], pub len: u8 }
+}
+
+/// Zero-allocation `@derive(Copy)` streaming decoder for quoted `logfmt` values.
+@derive(Copy, Eq, Show)
+pub struct UnescapeIter {
+    pub pos: u64
+    pub end: u64
+    pub quoted: bool
+    pub has_escapes: bool
+    pub compat: bool
+}
+
+/// Construct an [[UnescapeIter]] for `v` using standard `logfmt` escape rules
+/// (`\"`, `\\`, `\n`, `\r`, `\t`, `\uXXXX`).
+@inline(always)
+pub fn UnescapeIter.new(v: ValueView) -> UnescapeIter {
+    UnescapeIter {
+        pos: v.raw.start,
+        end: v.raw.end,
+        quoted: v.quoted,
+        has_escapes: v.has_escapes,
+        compat: false,
+    }
+}
+
+/// Construct an [[UnescapeIter]] for `v` using exact Rust `logfmt 0.0.2` escape rules.
+@inline(always)
+pub fn UnescapeIter.new_compat(v: ValueView) -> UnescapeIter {
+    UnescapeIter {
+        pos: v.raw.start,
+        end: v.raw.end,
+        quoted: v.quoted,
+        has_escapes: v.has_escapes,
+        compat: true,
+    }
+}
+
+/// Yield the next decoded [[UnescapedSegment]] from `it` over `data` with **0 heap allocations**.
+@inline
+pub fn next_unescaped_segment(mut it: UnescapeIter, data: [u8]) -> Option<UnescapedSegment> {
+    if it.pos >= it.end {
+        return .None
+    }
+    if !it.quoted || !it.has_escapes {
+        let s: Span = Span.new(it.pos, it.end)
+        it.pos = it.end
+        return .Some(.Slice { span: s })
+    }
+    let bs: u64 = std.bytes.find_byte(data, it.pos, it.end, 0x5Cu8)
+    if bs > it.pos {
+        let s: Span = Span.new(it.pos, bs)
+        it.pos = bs
+        return .Some(.Slice { span: s })
+    }
+    // Now data[it.pos] == '\\' (0x5C).
+    if it.compat {
+        // Exact Rust `logfmt 0.0.2`: consecutive `\` collapse to a single pending
+        // escape flag; if followed by `"` emit `"`, if followed by another byte
+        // emit one `\` (leaving the following byte for the next call), and if at
+        // EOF emit nothing.
+        let p: u64 = it.pos
+        while p < it.end && data[p] == 0x5Cu8 {
+            p += 1u64
+        }
+        if p >= it.end {
+            it.pos = it.end
+            return .None
+        }
+        if data[p] == 0x22u8 {
+            it.pos = p + 1u64
+            return .Some(.Byte { byte: 0x22u8 })
+        }
+        it.pos = p
+        return .Some(.Byte { byte: 0x5Cu8 })
+    }
+
+    if it.pos + 1u64 >= it.end {
+        it.pos = it.end
+        return .Some(.Byte { byte: 0x5Cu8 })
+    }
+    let nxt: u8 = data[it.pos + 1u64]
+    if nxt == 0x22u8 {
+        it.pos += 2u64
+        return .Some(.Byte { byte: 0x22u8 })
+    } else if nxt == 0x5Cu8 {
+        it.pos += 2u64
+        return .Some(.Byte { byte: 0x5Cu8 })
+    } else if nxt == 0x6Eu8 {
+        it.pos += 2u64
+        return .Some(.Byte { byte: 0x0Au8 })
+    } else if nxt == 0x72u8 {
+        it.pos += 2u64
+        return .Some(.Byte { byte: 0x0Du8 })
+    } else if nxt == 0x74u8 {
+        it.pos += 2u64
+        return .Some(.Byte { byte: 0x09u8 })
+    } else if nxt == 0x75u8 {
+        if decode_hex4_scalar(data, it.pos + 2u64, it.end) is .Some(cp) {
+            it.pos += 6u64
+            let (buf, len): ([u8; 4], u8) = encode_bmp_utf8(cp)
+            return .Some(.Utf8 { bytes: buf, len: len })
+        }
+    }
+    // Lenient fallback for unknown escapes: preserve the literal `\`.
+    it.pos += 1u64
+    .Some(.Byte { byte: 0x5Cu8 })
+}
+
+/// Method alias for [[next_unescaped_segment]].
+@inline(always)
+pub fn UnescapeIter.next(mut it: UnescapeIter, data: [u8]) -> Option<UnescapedSegment> {
+    next_unescaped_segment(mut it, data)
+}
+
+/// Unescape `v` directly into caller-provided `dst` with **0 heap allocations**,
+/// returning the exact number of decoded bytes written.
+pub fn unescape_value_into(v: ValueView, data: [u8], mut dst: [u8]) -> u64 fails { LogfmtError } {
+    unescape_value_into_compat(v, data, false, mut dst)?
+}
+
+/// Unescape `v` directly into `dst` with optional `logfmt 0.0.2` compat escape rules
+/// and **0 heap allocations**.
+pub fn unescape_value_into_compat(
+    v: ValueView,
+    data: [u8],
+    compat: bool,
+    mut dst: [u8],
+) -> u64 fails { LogfmtError } {
+    if !v.quoted || !v.has_escapes {
+        let len: u64 = v.raw.len()
+        if len > dst.len() {
+            fail LogfmtError.buffer_too_small(len)
+        }
+        let i: u64 = 0u64
+        while i < len {
+            dst[i] = data[v.raw.start + i]
+            i += 1u64
+        }
+        return len
+    }
+    let it: UnescapeIter = if compat { UnescapeIter.new_compat(v) } else { UnescapeIter.new(v) }
+    let w: u64 = 0u64
+    let cap: u64 = dst.len()
+    loop {
+        let .Some(seg) = next_unescaped_segment(mut it, data) else { break }
+        match seg {
+            .Slice { span } => {
+                let slen: u64 = span.len()
+                if w + slen > cap {
+                    fail LogfmtError.buffer_too_small(w + slen)
+                }
+                let i: u64 = 0u64
+                while i < slen {
+                    dst[w + i] = data[span.start + i]
+                    i += 1u64
+                }
+                w += slen
+            },
+            .Byte { byte } => {
+                if w + 1u64 > cap {
+                    fail LogfmtError.buffer_too_small(w + 1u64)
+                }
+                dst[w] = byte
+                w += 1u64
+            },
+            .Utf8 { bytes, len } => {
+                let ulen: u64 = len.to_u64()
+                if w + ulen > cap {
+                    fail LogfmtError.buffer_too_small(w + ulen)
+                }
+                let i: u64 = 0u64
+                while i < ulen {
+                    dst[w + i] = bytes[i]
+                    i += 1u64
+                }
+                w += ulen
+            },
+        }
+    }
+    w
+}
+
+/// Method alias for [[unescape_value_into]].
+@inline(always)
+pub fn ValueView.unescape_into(v: ValueView, data: [u8], mut dst: [u8]) -> u64 fails { LogfmtError } {
+    unescape_value_into(v, data, mut dst)?
+}
+
+/// Compare the decoded bytes of `v` against `target` with **0 heap allocations**.
+pub fn ValueView.eq_bytes(v: ValueView, data: [u8], target: [u8]) -> bool {
+    if !v.quoted || !v.has_escapes {
+        return std.bytes.eq(data[v.raw.start..v.raw.end], target)
+    }
+    let it: UnescapeIter = UnescapeIter.new(v)
+    let pos: u64 = 0u64
+    let tlen: u64 = target.len()
+    loop {
+        let .Some(seg) = next_unescaped_segment(mut it, data) else { break }
+        match seg {
+            .Slice { span } => {
+                let slen: u64 = span.len()
+                if pos + slen > tlen {
+                    return false
+                }
+                if !std.bytes.eq(data[span.start..span.end], target[pos..(pos + slen)]) {
+                    return false
+                }
+                pos += slen
+            },
+            .Byte { byte } => {
+                if pos >= tlen || target[pos] != byte {
+                    return false
+                }
+                pos += 1u64
+            },
+            .Utf8 { bytes, len } => {
+                let ulen: u64 = len.to_u64()
+                if pos + ulen > tlen {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < ulen {
+                    if target[pos + i] != bytes[i] {
+                        return false
+                    }
+                    i += 1u64
+                }
+                pos += ulen
+            },
+        }
+    }
+    pos == tlen
+}
+
+/// Append the decoded bytes of `v` into `out`.
+pub fn ValueView.push_unescaped(v: ValueView, data: [u8], mut out: std.bytes.Bytes) {
+    v.push_unescaped_mode(data, false, mut out)
+}
+
+/// Append the decoded bytes of `v` into `out`, optionally using `logfmt 0.0.2` compat escapes.
+pub fn ValueView.push_unescaped_mode(
+    v: ValueView,
+    data: [u8],
+    compat: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if !v.quoted || !v.has_escapes {
+        out.push_bytes(data[v.raw.start..v.raw.end])
+        return
+    }
+    let it: UnescapeIter = if compat { UnescapeIter.new_compat(v) } else { UnescapeIter.new(v) }
+    loop {
+        let .Some(seg) = next_unescaped_segment(mut it, data) else { break }
+        match seg {
+            .Slice { span } => out.push_bytes(data[span.start..span.end]),
+            .Byte { byte } => out.push_byte(byte),
+            .Utf8 { bytes, len } => out.push_bytes(bytes[0u64..len.to_u64()]),
+        }
+    }
+}
+
+/// Decode `v` into an owned UTF-8 `str` (fails `.InvalidUtf8` if the decoded bytes are malformed).
+pub fn ValueView.to_str(v: ValueView, data: [u8]) -> str fails { LogfmtError } {
+    if !v.quoted || !v.has_escapes {
+        let s: str = std.bytes.to_str(data[v.raw.start..v.raw.end]) catch {
+            std.Malformed { at } => fail LogfmtError.new(.InvalidUtf8, v.raw.start + at, 0u64, 0u64),
+        }
+        return s
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v.raw.len())
+    v.push_unescaped(data, mut out)
+    out.into_str() catch {
+        std.Malformed { at } => fail LogfmtError.new(.InvalidUtf8, v.raw.start + at, 0u64, 0u64),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PairView & LogfmtLineIter & LogfmtPairIter
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of one `logfmt` key/value pair (or bare boolean flag).
+@derive(Copy, Eq, Show)
+pub struct PairView {
+    pub key: Span
+    pub value: Option<ValueView>
+    pub line: u64
+    pub col: u64
+}
+
+/// Borrow the key bytes of `p` from `data`.
+@inline(always)
+pub fn PairView.key_bytes(p: PairView, data: [u8]) -> [u8] {
+    data[p.key.start..p.key.end]
+}
+
+/// Return `true` when `p` is a bare flag with no `=` value (`value is .None`).
+@inline(always)
+pub fn PairView.is_flag(p: PairView) -> bool {
+    p.value is .None
+}
+
+/// Zero-allocation view of one line inside a multi-line `logfmt` buffer.
+@derive(Copy, Eq, Show)
+pub struct LineView {
+    pub span: Span
+    pub line_num: u64
+}
+
+/// Return `true` when `lv` contains no bytes.
+@inline(always)
+pub fn LineView.is_empty(lv: LineView) -> bool {
+    lv.span.is_empty()
+}
+
+/// Borrow the raw bytes of line `lv` (without trailing `\n` or `\r\n`).
+@inline(always)
+pub fn LineView.bytes(lv: LineView, data: [u8]) -> [u8] {
+    data[lv.span.start..lv.span.end]
+}
+
+/// Create a [[LogfmtPairIter]] over line `lv` with the requested `mode`.
+@inline(always)
+pub fn LineView.pairs(lv: LineView, mode: ParseMode) -> LogfmtPairIter {
+    LogfmtPairIter.from_span(lv.span, lv.line_num, mode)
+}
+
+/// Zero-allocation `@derive(Copy)` line iterator matching Rust `str::lines()` semantics
+/// (splits on `\n`, strips a single `\r` immediately preceding `\n`, omits trailing
+/// empty line after a final `\n`).
+@derive(Copy, Eq, Show)
+pub struct LogfmtLineIter {
+    pub pos: u64
+    pub end: u64
+    pub line_num: u64
+}
+
+/// Construct a [[LogfmtLineIter]] covering `0..data.len()`.
+@inline(always)
+pub fn LogfmtLineIter.new(data: [u8]) -> LogfmtLineIter {
+    LogfmtLineIter { pos: 0u64, end: data.len(), line_num: 0u64 }
+}
+
+/// Construct a [[LogfmtLineIter]] covering a sub-span `span`.
+@inline(always)
+pub fn LogfmtLineIter.from_span(span: Span) -> LogfmtLineIter {
+    LogfmtLineIter { pos: span.start, end: span.end, line_num: 0u64 }
+}
+
+/// Yield the next [[LineView]] from `data` using SIMD `std.bytes.find_byte` (`0` heap allocs).
+@inline
+pub fn LogfmtLineIter.next(mut it: LogfmtLineIter, data: [u8]) -> Option<LineView> {
+    if it.pos >= it.end {
+        return .None
+    }
+    let start: u64 = it.pos
+    let nl: u64 = std.bytes.find_byte(data, start, it.end, 0x0Au8)
+    let line_end: u64 = if nl < it.end {
+        it.pos = nl + 1u64
+        if nl > start && data[nl - 1u64] == 0x0Du8 { nl - 1u64 } else { nl }
+    } else {
+        it.pos = it.end
+        it.end
+    }
+    it.line_num += 1u64
+    .Some(LineView { span: Span.new(start, line_end), line_num: it.line_num })
+}
+
+/// Yield the next non-empty [[LineView]] from `data` (`0` heap allocs).
+@inline
+pub fn LogfmtLineIter.next_non_empty(mut it: LogfmtLineIter, data: [u8]) -> Option<LineView> {
+    loop {
+        let .Some(lv) = it.next(data) else { return .None }
+        if !lv.is_empty() {
+            return .Some(lv)
+        }
+    }
+}
+
+/// Zero-allocation `@derive(Copy)` pair iterator over a single `logfmt` line.
+@derive(Copy, Eq, Show)
+pub struct LogfmtPairIter {
+    pub pos: u64
+    pub end: u64
+    pub line_start: u64
+    pub line: u64
+    pub mode: ParseMode
+    priv utf8_checked: bool
+    priv compat_done: bool
+}
+
+/// Construct a lenient [[LogfmtPairIter]] over `data` (line 1).
+@inline(always)
+pub fn LogfmtPairIter.new(data: [u8]) -> LogfmtPairIter {
+    LogfmtPairIter.from_span(Span.new(0u64, data.len()), 1u64, .Lenient)
+}
+
+/// Construct a strict [[LogfmtPairIter]] over `data` (line 1).
+@inline(always)
+pub fn LogfmtPairIter.new_strict(data: [u8]) -> LogfmtPairIter {
+    LogfmtPairIter.from_span(Span.new(0u64, data.len()), 1u64, .Strict)
+}
+
+/// Construct a [[LogfmtPairIter]] over `data` with explicit `mode`.
+@inline(always)
+pub fn LogfmtPairIter.with_mode(data: [u8], mode: ParseMode) -> LogfmtPairIter {
+    LogfmtPairIter.from_span(Span.new(0u64, data.len()), 1u64, mode)
+}
+
+/// Construct a [[LogfmtPairIter]] over line sub-span `span` at 1-based `line`.
+@inline(always)
+pub fn LogfmtPairIter.from_span(span: Span, line: u64, mode: ParseMode) -> LogfmtPairIter {
+    LogfmtPairIter {
+        pos: span.start,
+        end: span.end,
+        line_start: span.start,
+        line: line,
+        mode: mode,
+        utf8_checked: false,
+        compat_done: false,
+    }
+}
+
+/// Skip a malformed token in lenient mode until the next unquoted space or tab.
+@inline
+priv fn skip_garbage_token(data: [u8], start: u64, end: u64) -> u64 {
+    let p: u64 = start
+    let quoted: bool = false
+    while p < end {
+        let b: u8 = data[p]
+        if quoted {
+            if b == 0x5Cu8 && p + 1u64 < end {
+                p += 2u64
+            } else if b == 0x22u8 {
+                quoted = false
+                p += 1u64
+            } else {
+                p += 1u64
+            }
+        } else {
+            if is_pair_sep(b) {
+                return p
+            } else if b == 0x22u8 {
+                quoted = true
+                p += 1u64
+            } else {
+                p += 1u64
+            }
+        }
+    }
+    end
+}
+
+/// Scan a quoted value starting after the opening `"` at `inner_start` in lenient mode.
+@inline
+priv fn scan_quoted_lenient(data: [u8], inner_start: u64, end: u64) -> (ValueView, u64) {
+    let p: u64 = inner_start
+    let has_escapes: bool = false
+    while p < end {
+        let hit: u64 = std.bytes.find_byte2(data, p, end, 0x22u8, 0x5Cu8)
+        if hit >= end {
+            return (make_quoted_view(inner_start, end, has_escapes), end)
+        }
+        if data[hit] == 0x22u8 {
+            return (make_quoted_view(inner_start, hit, has_escapes), hit + 1u64)
+        }
+        // Backslash escape: skip next byte if present.
+        has_escapes = true
+        if hit + 1u64 >= end {
+            return (ValueView.quoted_escaped(Span.new(inner_start, end)), end)
+        }
+        p = hit + 2u64
+    }
+    (make_quoted_view(inner_start, end, has_escapes), end)
+}
+
+/// Scan a quoted value starting after the opening `"` at `inner_start` in strict mode.
+@inline
+priv fn scan_quoted_strict(
+    data: [u8],
+    quote_at: u64,
+    end: u64,
+    line: u64,
+    line_start: u64,
+) -> (ValueView, u64) fails { LogfmtError } {
+    let inner_start: u64 = quote_at + 1u64
+    let p: u64 = inner_start
+    let has_escapes: bool = false
+    while p < end {
+        let hit: u64 = std.bytes.find_stop_nibble(data, p, end, QUOTED_STRICT_LO, QUOTED_STRICT_HI)
+        if hit >= end {
+            fail LogfmtError.new(.UnterminatedQuote, quote_at, line, (quote_at - line_start) + 1u64)
+        }
+        let b: u8 = data[hit]
+        if b == 0x22u8 {
+            let after: u64 = hit + 1u64
+            if after < end && !is_pair_sep(data[after]) {
+                fail LogfmtError.new(.UnexpectedQuote, after, line, (after - line_start) + 1u64)
+            }
+            return (make_quoted_view(inner_start, hit, has_escapes), after)
+        }
+        if b == 0x5Cu8 {
+            has_escapes = true
+            if hit + 1u64 >= end {
+                fail LogfmtError.new(.InvalidEscape, hit, line, (hit - line_start) + 1u64)
+            }
+            let esc: u8 = data[hit + 1u64]
+            if esc == 0x22u8 || esc == 0x5Cu8 || esc == 0x6Eu8 || esc == 0x72u8 || esc == 0x74u8 {
+                p = hit + 2u64
+            } else if esc == 0x75u8 {
+                if decode_hex4_scalar(data, hit + 2u64, end) is .Some(_) {
+                    p = hit + 6u64
+                } else {
+                    fail LogfmtError.new(.InvalidEscape, hit, line, (hit - line_start) + 1u64)
+                }
+            } else {
+                fail LogfmtError.new(.InvalidEscape, hit, line, (hit - line_start) + 1u64)
+            }
+        } else {
+            // Raw NUL, LF, or CR inside quoted string.
+            fail LogfmtError.new(.InvalidValueChar, hit, line, (hit - line_start) + 1u64)
+        }
+    }
+    fail LogfmtError.new(.UnterminatedQuote, quote_at, line, (quote_at - line_start) + 1u64)
+}
+
+/// Exact Rust `logfmt 0.0.2` single-pair step on `it` (`mode == .Compat`).
+priv fn next_compat_pair(mut it: LogfmtPairIter, data: [u8]) -> Option<PairView> {
+    if it.compat_done {
+        return .None
+    }
+    let p: u64 = it.pos
+    let end: u64 = it.end
+    let has_key: bool = false
+    let key_span: Span = Span.empty(p)
+    let buf_start: u64 = p
+    let buf_end: u64 = p
+    let buf_non_empty: bool = false
+    let buf_quoted: bool = false
+    let buf_escapes: bool = false
+    let escape: bool = false
+    let garbage: bool = false
+    let quoted: bool = false
+    let col: u64 = (p - it.line_start) + 1u64
+
+    while p < end {
+        let b: u8 = data[p]
+        if !quoted && b == 0x20u8 {
+            if buf_non_empty {
+                if !garbage {
+                    it.pos = p + 1u64
+                    if has_key {
+                        let vv: ValueView = ValueView {
+                            raw: Span.new(buf_start, buf_end),
+                            quoted: buf_quoted,
+                            has_escapes: buf_escapes,
+                        }
+                        return .Some(PairView {
+                            key: key_span,
+                            value: .Some(vv),
+                            line: it.line,
+                            col: col,
+                        })
+                    } else {
+                        return .Some(PairView {
+                            key: Span.new(buf_start, buf_end),
+                            value: .None,
+                            line: it.line,
+                            col: col,
+                        })
+                    }
+                }
+                buf_non_empty = false
+                buf_quoted = false
+                buf_escapes = false
+            }
+            garbage = false
+            p += 1u64
+        } else if !quoted && b == 0x3Du8 {
+            if buf_non_empty {
+                has_key = true
+                key_span = Span.new(buf_start, buf_end)
+                buf_non_empty = false
+                buf_quoted = false
+                buf_escapes = false
+            } else {
+                garbage = true
+            }
+            p += 1u64
+        } else if quoted && b == 0x5Cu8 {
+            escape = true
+            buf_escapes = true
+            p += 1u64
+        } else if b == 0x22u8 {
+            if escape {
+                if !buf_non_empty {
+                    buf_start = p - 1u64
+                    buf_non_empty = true
+                    if !has_key { col = (buf_start - it.line_start) + 1u64 }
+                }
+                buf_end = p + 1u64
+                escape = false
+            } else {
+                quoted = !quoted
+                if quoted {
+                    buf_quoted = true
+                    if !buf_non_empty {
+                        buf_start = p + 1u64
+                        buf_end = p + 1u64
+                    }
+                }
+            }
+            p += 1u64
+        } else {
+            if escape {
+                if !buf_non_empty {
+                    buf_start = p - 1u64
+                    buf_non_empty = true
+                    if !has_key { col = (buf_start - it.line_start) + 1u64 }
+                }
+                escape = false
+            } else if !buf_non_empty {
+                buf_start = p
+                buf_non_empty = true
+                if !has_key { col = (buf_start - it.line_start) + 1u64 }
+            }
+            buf_end = p + 1u64
+            p += 1u64
+        }
+    }
+
+    it.pos = end
+    it.compat_done = true
+    if garbage {
+        return .None
+    }
+    if has_key {
+        let vs: Span = if buf_non_empty { Span.new(buf_start, buf_end) } else { Span.empty(end) }
+        let vv: ValueView = ValueView { raw: vs, quoted: buf_quoted, has_escapes: buf_escapes }
+        .Some(PairView { key: key_span, value: .Some(vv), line: it.line, col: col })
+    } else {
+        let ks: Span = if buf_non_empty { Span.new(buf_start, buf_end) } else { Span.empty(end) }
+        .Some(PairView { key: ks, value: .None, line: it.line, col: col })
+    }
+}
+
+/// Yield the next [[PairView]] from `it` over `data` in lenient (or compat) mode
+/// with **0 heap allocations**.
+@inline
+pub fn LogfmtPairIter.next(mut it: LogfmtPairIter, data: [u8]) -> Option<PairView> {
+    if it.mode == .Compat {
+        return next_compat_pair(mut it, data)
+    }
+    let end: u64 = it.end
+    loop {
+        let p: u64 = it.pos
+        while p < end && is_pair_sep(data[p]) {
+            p += 1u64
+        }
+        if p >= end {
+            it.pos = end
+            return .None
+        }
+        let key_start: u64 = p
+        let col: u64 = (key_start - it.line_start) + 1u64
+        let first: u8 = data[p]
+        if first == 0x3Du8 || first == 0x22u8 {
+            // Leading `=garbage` or stray leading quote: skip token in lenient mode.
+            it.pos = skip_garbage_token(data, p, end)
+            continue
+        }
+
+        let q: u64 = std.bytes.find_stop_nibble(data, p, end, KEY_STOP_LO, KEY_STOP_HI)
+        if q >= end || is_pair_sep(data[q]) {
+            it.pos = q
+            return .Some(PairView {
+                key: Span.new(key_start, q),
+                value: .None,
+                line: it.line,
+                col: col,
+            })
+        }
+        if data[q] == 0x3Du8 {
+            let key_span: Span = Span.new(key_start, q)
+            let val_start: u64 = q + 1u64
+            if val_start >= end || is_pair_sep(data[val_start]) {
+                it.pos = val_start
+                let empty_v: ValueView = ValueView.unquoted(Span.empty(val_start))
+                return .Some(PairView {
+                    key: key_span,
+                    value: .Some(empty_v),
+                    line: it.line,
+                    col: col,
+                })
+            }
+            if data[val_start] == 0x22u8 {
+                let (vv, next_pos): (ValueView, u64) = scan_quoted_lenient(data, val_start + 1u64, end)
+                it.pos = next_pos
+                return .Some(PairView {
+                    key: key_span,
+                    value: .Some(vv),
+                    line: it.line,
+                    col: col,
+                })
+            }
+            let vq: u64 = std.bytes.find_stop_nibble(data, val_start, end, KEY_STOP_LO, KEY_STOP_HI)
+            let val_end: u64 = if vq >= end || is_pair_sep(data[vq]) {
+                vq
+            } else {
+                std.bytes.find_byte2(data, vq + 1u64, end, 0x20u8, 0x09u8)
+            }
+            it.pos = val_end
+            let uv: ValueView = ValueView.unquoted(Span.new(val_start, val_end))
+            return .Some(PairView {
+                key: key_span,
+                value: .Some(uv),
+                line: it.line,
+                col: col,
+            })
+        }
+
+        // Control byte or stray quote inside key in lenient mode: skip token cleanly.
+        it.pos = skip_garbage_token(data, q + 1u64, end)
+    }
+}
+
+/// Yield the next [[PairView]] from `it` over `data` with full strict validation
+/// (UTF-8, key/value character classes, escapes, closing quotes) and **0 heap allocations**.
+@inline
+pub fn LogfmtPairIter.next_strict(
+    mut it: LogfmtPairIter,
+    data: [u8],
+) -> Option<PairView> fails { LogfmtError } {
+    let end: u64 = it.end
+    if !it.utf8_checked {
+        if !std.bytes.is_valid_utf8_range(data, it.line_start, end) {
+            fail LogfmtError.new(.InvalidUtf8, it.line_start, it.line, 1u64)
+        }
+        it.utf8_checked = true
+    }
+    let p: u64 = it.pos
+    while p < end && is_pair_sep(data[p]) {
+        p += 1u64
+    }
+    if p >= end {
+        it.pos = end
+        return .None
+    }
+    let key_start: u64 = p
+    let col: u64 = (key_start - it.line_start) + 1u64
+    let first: u8 = data[p]
+    if first == 0x3Du8 {
+        fail LogfmtError.new(.EmptyKey, p, it.line, col)
+    }
+    if first == 0x22u8 || first < 0x20u8 || first == 0x7Fu8 {
+        fail LogfmtError.new(.InvalidKeyChar, p, it.line, col)
+    }
+
+    let q: u64 = std.bytes.find_stop_nibble(data, p, end, KEY_STOP_LO, KEY_STOP_HI)
+    if q >= end || is_pair_sep(data[q]) {
+        it.pos = q
+        return .Some(PairView {
+            key: Span.new(key_start, q),
+            value: .None,
+            line: it.line,
+            col: col,
+        })
+    }
+    if data[q] != 0x3Du8 {
+        fail LogfmtError.new(.InvalidKeyChar, q, it.line, (q - it.line_start) + 1u64)
+    }
+
+    let key_span: Span = Span.new(key_start, q)
+    let val_start: u64 = q + 1u64
+    if val_start >= end || is_pair_sep(data[val_start]) {
+        it.pos = val_start
+        let empty_v: ValueView = ValueView.unquoted(Span.empty(val_start))
+        return .Some(PairView {
+            key: key_span,
+            value: .Some(empty_v),
+            line: it.line,
+            col: col,
+        })
+    }
+    if data[val_start] == 0x22u8 {
+        let (vv, next_pos): (ValueView, u64) = scan_quoted_strict(
+            data,
+            val_start,
+            end,
+            it.line,
+            it.line_start,
+        )?
+        it.pos = next_pos
+        return .Some(PairView {
+            key: key_span,
+            value: .Some(vv),
+            line: it.line,
+            col: col,
+        })
+    }
+
+    let vq: u64 = std.bytes.find_stop_nibble(data, val_start, end, KEY_STOP_LO, KEY_STOP_HI)
+    if vq < end && !is_pair_sep(data[vq]) {
+        let bad: u8 = data[vq]
+        let bad_col: u64 = (vq - it.line_start) + 1u64
+        if bad == 0x22u8 {
+            fail LogfmtError.new(.UnexpectedQuote, vq, it.line, bad_col)
+        } else if bad == 0x3Du8 {
+            fail LogfmtError.new(.UnexpectedEquals, vq, it.line, bad_col)
+        } else {
+            fail LogfmtError.new(.InvalidValueChar, vq, it.line, bad_col)
+        }
+    }
+    it.pos = vq
+    let uv: ValueView = ValueView.unquoted(Span.new(val_start, vq))
+    .Some(PairView {
+        key: key_span,
+        value: .Some(uv),
+        line: it.line,
+        col: col,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Multi-Line Stream Summary & FNV-1a Fold
+// ---------------------------------------------------------------------------
+
+/// Aggregate statistics produced by [[scan_logfmt_summary]] / [[scan_logfmt_summary_strict]]
+/// with **0 heap allocations**.
+@derive(Eq, Show)
+pub struct LogfmtSummary {
+    pub lines: u64
+    pub empty_lines: u64
+    pub pairs: u64
+    pub flags: u64
+    pub empty_values: u64
+    pub quoted_values: u64
+    pub escaped_values: u64
+    pub key_bytes: u64
+    pub value_bytes: u64
+}
+
+/// Construct a zeroed [[LogfmtSummary]].
+@inline(always)
+pub fn LogfmtSummary.zero() -> LogfmtSummary {
+    LogfmtSummary {
+        lines: 0u64,
+        empty_lines: 0u64,
+        pairs: 0u64,
+        flags: 0u64,
+        empty_values: 0u64,
+        quoted_values: 0u64,
+        escaped_values: 0u64,
+        key_bytes: 0u64,
+        value_bytes: 0u64,
+    }
+}
+
+/// Compute the decoded byte length of `v` with **0 heap allocations**.
+@inline
+priv fn decoded_value_len(v: ValueView, data: [u8]) -> u64 {
+    if !v.quoted || !v.has_escapes {
+        return v.raw.len()
+    }
+    let it: UnescapeIter = UnescapeIter.new(v)
+    let total: u64 = 0u64
+    loop {
+        let .Some(seg) = next_unescaped_segment(mut it, data) else { break }
+        match seg {
+            .Slice { span } => total += span.len(),
+            .Byte { .. } => total += 1u64,
+            .Utf8 { len, .. } => total += len.to_u64(),
+        }
+    }
+    total
+}
+
+/// Scan an entire multi-line `logfmt` stream in lenient mode and collect
+/// [[LogfmtSummary]] statistics with **0 heap allocations**.
+pub fn scan_logfmt_summary(data: [u8]) -> LogfmtSummary {
+    let s: LogfmtSummary = LogfmtSummary.zero()
+    let lines: LogfmtLineIter = LogfmtLineIter.new(data)
+    loop {
+        let .Some(lv) = lines.next(data) else { break }
+        if lv.is_empty() {
+            s.empty_lines += 1u64
+            continue
+        }
+        s.lines += 1u64
+        let pit: LogfmtPairIter = lv.pairs(.Lenient)
+        loop {
+            let .Some(pv) = pit.next(data) else { break }
+            s.pairs += 1u64
+            s.key_bytes += pv.key.len()
+            if pv.value is .Some(vv) {
+                if vv.quoted { s.quoted_values += 1u64 }
+                if vv.has_escapes { s.escaped_values += 1u64 }
+                let dlen: u64 = decoded_value_len(vv, data)
+                if dlen == 0u64 { s.empty_values += 1u64 }
+                s.value_bytes += dlen
+            } else {
+                s.flags += 1u64
+            }
+        }
+    }
+    s
+}
+
+/// Scan an entire multi-line `logfmt` stream in strict mode and collect
+/// [[LogfmtSummary]] statistics with **0 heap allocations**.
+pub fn scan_logfmt_summary_strict(data: [u8]) -> LogfmtSummary fails { LogfmtError } {
+    let s: LogfmtSummary = LogfmtSummary.zero()
+    let lines: LogfmtLineIter = LogfmtLineIter.new(data)
+    loop {
+        let .Some(lv) = lines.next(data) else { break }
+        if lv.is_empty() {
+            s.empty_lines += 1u64
+            continue
+        }
+        s.lines += 1u64
+        let pit: LogfmtPairIter = lv.pairs(.Strict)
+        loop {
+            let .Some(pv) = pit.next_strict(data)? else { break }
+            s.pairs += 1u64
+            s.key_bytes += pv.key.len()
+            if pv.value is .Some(vv) {
+                if vv.quoted { s.quoted_values += 1u64 }
+                if vv.has_escapes { s.escaped_values += 1u64 }
+                let dlen: u64 = decoded_value_len(vv, data)
+                if dlen == 0u64 { s.empty_values += 1u64 }
+                s.value_bytes += dlen
+            } else {
+                s.flags += 1u64
+            }
+        }
+    }
+    s
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_fold_span(h0: u64, data: [u8], start: u64, end: u64) -> u64 {
+    let h: u64 = h0
+    let i: u64 = start
+    while i < end {
+        h = (h ^ data[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+/// Fold the decoded bytes of `v` into FNV-1a state `h0` in a single pass with
+/// **0 heap allocations**, returning `(new_h, decoded_byte_len)`.
+@inline
+@overflow(wrap)
+priv fn fnv_fold_value(h0: u64, v: ValueView, data: [u8]) -> (u64, u64) {
+    if !v.quoted || !v.has_escapes {
+        let len: u64 = v.raw.len()
+        let h: u64 = fnv_fold_span(h0, data, v.raw.start, v.raw.end)
+        return (h, len)
+    }
+    let it: UnescapeIter = UnescapeIter.new(v)
+    let h: u64 = h0
+    let len: u64 = 0u64
+    loop {
+        let .Some(seg) = next_unescaped_segment(mut it, data) else { break }
+        match seg {
+            .Slice { span } => {
+                h = fnv_fold_span(h, data, span.start, span.end)
+                len += span.len()
+            },
+            .Byte { byte } => {
+                h = (h ^ byte.to_u64()) * FNV_PRIME
+                len += 1u64
+            },
+            .Utf8 { bytes, len: ulen } => {
+                let n: u64 = ulen.to_u64()
+                let i: u64 = 0u64
+                while i < n {
+                    h = (h ^ bytes[i].to_u64()) * FNV_PRIME
+                    i += 1u64
+                }
+                len += n
+            },
+        }
+    }
+    (h, len)
+}
+
+/// Fold every logical `(key, Option<decoded_value>)` pair across all non-empty
+/// lines of `data` into a 64-bit FNV-1a digest starting from `init`, with
+/// **0 heap allocations** (lenient mode).
+///
+/// For each non-empty line:
+/// - For each pair: fold `key.len()`, `key` bytes; if `Some(val)` fold `1`,
+///   decoded `val` bytes, `decoded_val.len()`; if `None` fold `0`.
+/// - Fold `line_pair_count`.
+/// After all lines: fold `non_empty_line_count`, then `total_pair_count`.
+@overflow(wrap)
+pub fn fold_logfmt_stream(data: [u8], init: u64) -> u64 {
+    let h: u64 = init
+    let line_count: u64 = 0u64
+    let total_pairs: u64 = 0u64
+    let lines: LogfmtLineIter = LogfmtLineIter.new(data)
+    loop {
+        let .Some(lv) = lines.next(data) else { break }
+        if lv.is_empty() {
+            continue
+        }
+        line_count += 1u64
+        let line_pairs: u64 = 0u64
+        let pit: LogfmtPairIter = lv.pairs(.Lenient)
+        loop {
+            let .Some(pv) = pit.next(data) else { break }
+            line_pairs += 1u64
+            h = fnv_mix(h, pv.key.len())
+            h = fnv_fold_span(h, data, pv.key.start, pv.key.end)
+            if pv.value is .Some(vv) {
+                h = fnv_mix(h, 1u64)
+                let (h2, vlen): (u64, u64) = fnv_fold_value(h, vv, data)
+                h = fnv_mix(h2, vlen)
+            } else {
+                h = fnv_mix(h, 0u64)
+            }
+        }
+        total_pairs += line_pairs
+        h = fnv_mix(h, line_pairs)
+    }
+    h = fnv_mix(h, line_count)
+    fnv_mix(h, total_pairs)
+}
+
+/// Strict-mode variant of [[fold_logfmt_stream]] that validates UTF-8 and strict
+/// `logfmt` syntax on every line while keeping **0 heap allocations**.
+/// Returns `(digest, non_empty_line_count, total_pair_count)`.
+@overflow(wrap)
+pub fn fold_logfmt_stream_strict_counts(
+    data: [u8],
+    init: u64,
+) -> (u64, u64, u64) fails { LogfmtError } {
+    if !std.bytes.is_valid_utf8(data) {
+        fail LogfmtError.new(.InvalidUtf8, 0u64, 1u64, 1u64)
+    }
+    let h: u64 = init
+    let line_count: u64 = 0u64
+    let total_pairs: u64 = 0u64
+    let lines: LogfmtLineIter = LogfmtLineIter.new(data)
+    loop {
+        let .Some(lv) = lines.next(data) else { break }
+        if lv.is_empty() {
+            continue
+        }
+        line_count += 1u64
+        let line_pairs: u64 = 0u64
+        // Entire input buffer was validated as UTF-8 once above via SIMD.
+        let pit: LogfmtPairIter = LogfmtPairIter {
+            pos: lv.span.start,
+            end: lv.span.end,
+            line_start: lv.span.start,
+            line: lv.line_num,
+            mode: .Strict,
+            utf8_checked: true,
+            compat_done: false,
+        }
+        loop {
+            let .Some(pv) = pit.next_strict(data)? else { break }
+            line_pairs += 1u64
+            h = fnv_mix(h, pv.key.len())
+            h = fnv_fold_span(h, data, pv.key.start, pv.key.end)
+            if pv.value is .Some(vv) {
+                h = fnv_mix(h, 1u64)
+                let (h2, vlen): (u64, u64) = fnv_fold_value(h, vv, data)
+                h = fnv_mix(h2, vlen)
+            } else {
+                h = fnv_mix(h, 0u64)
+            }
+        }
+        total_pairs += line_pairs
+        h = fnv_mix(h, line_pairs)
+    }
+    h = fnv_mix(h, line_count)
+    h = fnv_mix(h, total_pairs)
+    (h, line_count, total_pairs)
+}
+
+/// Strict-mode variant of [[fold_logfmt_stream]] returning only the final FNV-1a digest.
+pub fn fold_logfmt_stream_strict(data: [u8], init: u64) -> u64 fails { LogfmtError } {
+    let (h, _, _): (u64, u64, u64) = fold_logfmt_stream_strict_counts(data, init)?
+    h
+}
