@@ -154,6 +154,27 @@ sw.finish_line(mut dst)?
   field log lines); callers indexing thousands of fields per line can stream directly
   with `LogfmtPairIter` or index into `std.SecureMap`.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `logfmt` 0.0.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`6941770392494065743`), ABBA interleaving, and `5×` liveness gates. Full harness and all 260 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 256-logfmt-kv Benchmark Workload (Multi-Line `logfmt` Structured Log Stream Parsing & Unescaping)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.270 ms/call | 1.304 ms/call | **Blood 4.82× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1864 KiB | 2264 KiB | -18% |
+| **Native ELF binary** (stripped release) | 152.8 KiB | 301.4 KiB | -49% |
+| **Release build time** (cold) | 2.2s | 2.8s | 1.3× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.391 ms/call | 1.683 ms/call | **Blood 4.30× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 16.1 KiB / **6.5 KiB** | 19.9 KiB / 8.2 KiB | -21% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 15.6 KiB / **7.1 KiB** | 17.1 KiB / 7.7 KiB | -9% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=46 executed=46 passed=46 failed=0 skipped=0 refused=0` (0.92s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 4.82× faster natively** (`0.270 ms` vs `1.304 ms`) and **Blood is 4.30× faster in WASM32** (-9% `Oz` gz), with `0 unsafe`, `caps: []`, -49% native ELF, and -18% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 - Licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
