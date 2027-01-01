@@ -1,0 +1,26 @@
+# logfmt-kv (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep Heroku/Go/Grafana logfmt structured log codec: SIMD zero-alloc LogfmtLineIter/LogfmtPairIter, strict/lenient/compat modes, typed extractors & zero-alloc SliceLogfmtWriter
+
+- Version: v0.1.0
+- Package name: logfmt_kv
+- Install: `blood pkg add github:Blood-Libs/logfmt-kv@v0.1.0 --name logfmt_kv`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/logfmt-kv
+- Docs: https://blood-libs.github.io/logfmt-kv/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.270 ms vs Rust 1.304 ms (4.82x Rust/Blood)
+- WASM32: Blood 0.391 ms vs Rust 1.683 ms
+- Native ELF: Blood 152.8 KiB vs Rust 301.4 KiB (-49%)
+- Peak RSS: Blood 1864 KiB vs Rust 2264 KiB (-18%)
+
+## Modules (5 source files, 3578 LOC, 18 pub fn)
+- `error.blood` (108 LOC, 0 pub fn, 4 pub types)
+- `parser.blood` (216 LOC, 8 pub fn, 0 pub types)
+- `stream.blood` (1268 LOC, 8 pub fn, 8 pub types)
+- `types.blood` (214 LOC, 0 pub fn, 2 pub types)
+- `writer.blood` (566 LOC, 2 pub fn, 2 pub types)
